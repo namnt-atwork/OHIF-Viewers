@@ -280,4 +280,36 @@ describe('StatePersistenceService', () => {
       await expect(adapter.getKeys()).resolves.toEqual([]);
     });
   });
+
+  describe('continuous persistence', () => {
+    it('persists the snapshot debounced after a grid change', async () => {
+      jest.useFakeTimers();
+      try {
+        window.history.pushState({}, '', '/viewer/DICOMWeb');
+        const { service, adapter } = createService();
+
+        service.onModeEnter(); // refreshGridSnapshot -> schedulePersist (300ms)
+
+        // No write yet — still inside the debounce window.
+        await expect(adapter.getKeys()).resolves.toEqual([]);
+
+        await jest.advanceTimersByTimeAsync(400);
+
+        await expect(adapter.getKeys()).resolves.toHaveLength(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('flushes on pagehide (tab close)', async () => {
+      window.history.pushState({}, '', '/viewer/DICOMWeb');
+      const { service, adapter } = createService();
+      service.onModeEnter();
+
+      window.dispatchEvent(new Event('pagehide'));
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      await expect(adapter.getKeys()).resolves.toHaveLength(1);
+    });
+  });
 });

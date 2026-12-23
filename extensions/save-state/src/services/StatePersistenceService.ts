@@ -47,12 +47,16 @@ export default class StatePersistenceService extends PubSubService {
   /** Live grid snapshot captured while the display set store is still intact. */
   private latestGrid: SerializedGrid | null = null;
   private gridUnsubscriptions: Array<{ unsubscribe: () => void }> = [];
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly persistDelayMs: number;
 
   constructor({ servicesManager, configuration = {} }) {
     super(StatePersistenceService.EVENTS);
     this.servicesManager = servicesManager;
     this.storageAdapter = configuration.storageAdapter ?? new IndexedDbAdapter();
     this.registry = new CaptureRegistry();
+    this.persistDelayMs = configuration.persistDelayMs ?? 300;
+    this.bindPageLifecycleHandlers();
   }
 
   getStorageAdapter(): StateStorageAdapter {
@@ -92,6 +96,7 @@ export default class StatePersistenceService extends PubSubService {
   private refreshGridSnapshot(): void {
     const { viewportGridService, displaySetService } = this.servicesManager?.services ?? {};
     this.latestGrid = captureGrid(viewportGridService, displaySetService);
+    this.schedulePersist();
   }
 
   private startGridSnapshotSubscription(): void {
@@ -117,6 +122,50 @@ export default class StatePersistenceService extends PubSubService {
         viewportGridService.subscribe(event, () => this.refreshGridSnapshot())
       );
     }
+  }
+
+  /**
+   * Schedules a debounced write of the current snapshot. This is the PRIMARY
+   * save trigger: state is persisted continuously during interaction, so it
+   * survives a tab close (where `onModeExit` never fires).
+   */
+  private schedulePersist(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+    }
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.capture().catch(() => {
+        // Ignore write failures; continuous persistence is best-effort.
+      });
+    }, this.persistDelayMs);
+  }
+
+  /**
+   * Best-effort flush when the tab is hidden or closed (`onModeExit` does not
+   * fire on tab close). `pagehide`/`visibilitychange` are more reliable than
+   * `beforeunload`. The state is already persisted continuously, so this only
+   * catches the trailing debounce window.
+   */
+  private bindPageLifecycleHandlers(): void {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    const flush = () => {
+      if (this.persistTimer) {
+        clearTimeout(this.persistTimer);
+        this.persistTimer = null;
+      }
+      this.capture().catch(() => {
+        // Ignore write failures on flush.
+      });
+    };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flush();
+      }
+    });
   }
 
   resolveModeId(): string {

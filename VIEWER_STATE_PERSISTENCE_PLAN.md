@@ -8,10 +8,10 @@
 
 ## 1. Goal
 
-When a user leaves a study, capture the current viewing state. When the user reopens the
-same study (in the same mode), restore that state instead of re-running the default hanging
-protocol. The restore must be **exact** for the state that is in scope, and must **fall back**
-to the current hanging-protocol behavior when there is no saved state.
+When a user leaves a study — **by navigating away or by closing the tab** — capture the current
+viewing state. When the user reopens the same study (in the same mode), restore that state instead
+of re-running the default hanging protocol. The restore must be **exact** for the state that is in
+scope, and must **fall back** to the current hanging-protocol behavior when there is no saved state.
 
 ---
 
@@ -23,7 +23,7 @@ to the current hanging-protocol behavior when there is no saved state.
 | Cross-device sync | **Out of scope.** State is local to the browser profile. |
 | Segmentation | **In scope** (Phase 5). Stored locally in IndexedDB. |
 | Per-user scoping | **Yes.** Stable id = `user?.profile?.sub` (fallback `profile.preferred_username`, then `''` when unauthenticated). |
-| Save trigger | **Auto-save only** (no manual button). **Continuous debounced capture** on state changes is the **primary** mechanism; `onModeExit`/`beforeunload` are best-effort flushes only — see §4 ordering (some domains are already cleared before `onModeExit`). |
+| Save trigger | **Auto-save only** (no manual button). **Continuous debounced persistence** (capture → write to IndexedDB) on state changes is the **primary** mechanism. `onModeExit` / `pagehide` / `visibilitychange` / `beforeunload` are **best-effort flushes only** — see §4 ordering (some domains are already cleared before `onModeExit`). |
 | Mode coverage | **All modes** (mode-agnostic). Implemented at the extension layer against core services. |
 | Restore timing | After the hanging-protocol `run` builds the grid (subscribe `viewportGridService.EVENTS.VIEWPORTS_READY`). |
 
@@ -94,6 +94,15 @@ best-effort flush, never the primary capture point.
 | Synchronizers | cornerstone **extension** `onModeExit` → `clearSynchronizersStore()` (`index.tsx:216`) | ❌ no — **capture continuously** |
 | Cine (playing) | cornerstone **extension** `onModeExit` → `setIsCineEnabled(false)` (`index.tsx:210`), **and** `CineService.onModeExit()` → `stopClip()` (service, `CineService.ts:67-72`) | ❌ no — **capture continuously** |
 | Segmentation | cornerstone **extension** `onModeExit` → `removeAllSegmentations()` (`index.tsx:223`) | ❌ no — **capture continuously** |
+
+> **Tab-close flow (product change):** in the future there is **no study-list page** — the user
+> opens a study directly into a mode (a new browser tab), interacts, and exits by **closing the
+> tab**. Closing a tab does **not** unmount React, so `onModeExit` (and every hook in the table
+> above) does **not** fire on exit. The table above therefore only describes the legacy
+> "navigate back to the list" flow. For the tab-close flow **every domain** must be captured
+> **and persisted continuously** (debounced write to IndexedDB), with a best-effort
+> `pagehide` / `visibilitychange` / `beforeunload` flush at the end. This is the primary trigger
+> model for all phases.
 
 **Service registration — no `getServicesModule`:** the extension contract has **no**
 `getServicesModule` (`ExtensionManager.ts:42-55`). Register `StatePersistenceService` inside
@@ -369,7 +378,8 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
 - Handle corrupt/partial data (fail open to default HP).
 - Storage quota handling + LRU eviction of old study records.
 - Multi-tab safety (avoid concurrent writes).
-- Best-effort `beforeunload` flush (state is already saved continuously during interaction).
+- Best-effort flush on tab close via `pagehide` / `visibilitychange` / `beforeunload` (state is
+  already persisted continuously during interaction — see §2).
 - Playwright E2E tests (using the repo's `ohif-test-agent` skill).
 
 **Definition of Done — Phase 6:**
@@ -398,14 +408,15 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
 | Segmentation too large for localStorage | Use IndexedDB (`idb@7`) with `Uint8Array`/Blob support. |
 | Segmentation has no `getState`/serialize (greenfield) | Dedicated spike first; narrow contour (RT/SEG) scope to "where supported". |
 | Multi-study (priors) keying | Key includes all `StudyInstanceUID`s currently open. |
-| `beforeunload` is unreliable for async writes | Save continuously (debounced) during interaction; `beforeunload` flush is best-effort only. |
+| `beforeunload`/`pagehide` are unreliable for async IndexedDB writes on tab close | Persist continuously (debounced) during interaction so the state is already written before the tab closes; `pagehide`/`visibilitychange`/`beforeunload` flush is best-effort only. |
 
 ---
 
 ## 8. How to Verify Each Phase
 
 1. Run the dev server: `pnpm run dev`.
-2. Open a study, change the state covered by the phase, navigate away, reopen the study.
+2. Open a study, change the state covered by the phase, then **navigate away (or close the tab)**
+   and reopen the study.
 3. Tick the phase checklist; every item must pass before moving to the next phase.
 4. For regression, toggle the extension off (remove from `platform/app/pluginConfig.json`) and
    confirm the default hanging protocol still behaves as before.
