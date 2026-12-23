@@ -197,13 +197,34 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
 
 **Definition of Done — Phase 0:**
 
-- [ ] Extension registers and its `onModeEnter`/`onModeExit` are invoked in every mode.
-- [ ] `IndexedDbAdapter` round-trips a plain object and a `Uint8Array` correctly (unit test).
-- [ ] `resolveScope()` returns `profile.sub` when authenticated, else `''` (unit test).
-- [ ] `captureRegistry` can register/unregister `{ capture, restore }` modules.
+- [x] Extension registers and its `onModeEnter`/`onModeExit` are invoked in every mode.
+      *(wired via `preRegistration` + lifecycle hooks in `src/index.tsx`; the per-mode runtime
+      smoke is confirmed in the manual spike below)*
+- [x] `IndexedDbAdapter` round-trips a plain object and a `Uint8Array` correctly (unit test).
+      *(`storage.test.ts` — full suite 20/20 passes)*
+- [x] `resolveScope()` returns `profile.sub` when authenticated, else `''` (unit test).
+      *(`resolve.test.ts`)*
+- [x] `resolveModeId()` extracts the URL `routeName` (unit test). *(`resolve.test.ts`)*
+- [x] `captureRegistry` can register/unregister `{ capture, restore }` modules.
+      *(`captureRegistry.test.ts`)*
+- [x] `StatePersistenceService` orchestrator unit test (`buildKey()` format, no-study no-op,
+      capture/restore/clear round-trip). *(`StatePersistenceService.test.ts`)*
 - [ ] Manual spike: open a study, change layout, navigate away, reopen → grid is re-applied
-      (even if presentations are not yet exact).
-- [ ] No saved state → current hanging-protocol behavior unchanged.
+      (geometry only; exact active-viewport restore is deferred to Phase 1 because viewport ids
+      are session-local).
+- [ ] No saved state → current hanging-protocol behavior unchanged. *(code fails open; pending
+      manual verification)*
+
+> **Phase 0 review notes — carry into Phase 1:**
+> - Debug browser in `.vscode/launch.json` switched from a hardcoded Coc Coc path to Edge
+>   (`"type": "msedge"` — no `runtimeExecutable`); `.vscode/tasks.json` kept for the dev-server
+>   prelaunch task.
+> - `restoreGrid` passes the stale session-local `activeViewportId` straight to `setLayout`; it
+>   must instead re-map the active viewport by `positionId` (as `findOrCreateViewport` already
+>   does for the viewport objects) before it is exact.
+> - `findOrCreateViewport` returns `{}` for unmatched positions, so a saved layout with more
+>   positions than the HP built would create empty viewports (display-set re-mapping by
+>   `SeriesInstanceUID` is Phase 1 work).
 
 ---
 

@@ -3,10 +3,9 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "type": "chrome",
+      "type": "msedge",
       "request": "launch",
-      "name": "OHIF: Debug Viewer (start dev server + Coc Coc)",
-      "runtimeExecutable": "C:\\Program Files\\CocCoc\\Browser\\Application\\browser.exe",
+      "name": "OHIF: Debug Viewer (start dev server + Edge)",
       "userDataDir": true,
       "url": "http://localhost:3000",
       "webRoot": "${workspaceFolder}",
@@ -24,10 +23,9 @@
       "preLaunchTask": "ohif: dev server"
     },
     {
-      "type": "chrome",
+      "type": "msedge",
       "request": "launch",
-      "name": "OHIF: Coc Coc (dev server already running)",
-      "runtimeExecutable": "C:\\Program Files\\CocCoc\\Browser\\Application\\browser.exe",
+      "name": "OHIF: Edge (dev server already running)",
       "userDataDir": true,
       "url": "http://localhost:3000",
       "webRoot": "${workspaceFolder}",

@@ -38,6 +38,12 @@ export default class StatePersistenceService extends PubSubService {
   private readonly servicesManager: Record<string, any>;
   private readonly storageAdapter: StateStorageAdapter;
   private readonly registry: CaptureRegistry;
+  /**
+   * Mode discriminator cached at `onModeEnter` (when the URL is still the mode
+   * route). It must not be read from the URL at `onModeExit`, because by then
+   * the URL has already changed to the worklist `/`.
+   */
+  private currentModeId: string | null = null;
 
   constructor({ servicesManager, configuration = {} }) {
     super(StatePersistenceService.EVENTS);
@@ -59,8 +65,19 @@ export default class StatePersistenceService extends PubSubService {
     return resolveScope(userAuthenticationService?.getUser?.());
   }
 
+  /**
+   * Called by the services manager on mode entry (before the extension's own
+   * `onModeEnter`). Caches the mode discriminator while the URL is still the
+   * mode route. `onModeExit` runs later, after the URL has changed to the
+   * worklist `/`, so reading the URL there would yield an empty discriminator
+   * and the storage key would not match the one used at capture.
+   */
+  public onModeEnter(): void {
+    this.currentModeId = resolveModeId();
+  }
+
   resolveModeId(): string {
-    return resolveModeId();
+    return this.currentModeId ?? resolveModeId();
   }
 
   resolveStudyInstanceUIDs(): string[] {
