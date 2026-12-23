@@ -4,7 +4,7 @@ import { IndexedDbAdapter } from './storage/IndexedDbAdapter';
 import { CaptureRegistry } from '../registry/captureRegistry';
 import { resolveScope } from '../utils/resolveScope';
 import { resolveModeId } from '../utils/resolveModeId';
-import { captureGrid, restoreGrid } from '../serialize/grid';
+import { captureGrid, restoreGrid, type SerializedGrid } from '../serialize/grid';
 
 export const SCHEMA_VERSION = 1;
 
@@ -44,6 +44,9 @@ export default class StatePersistenceService extends PubSubService {
    * the URL has already changed to the worklist `/`.
    */
   private currentModeId: string | null = null;
+  /** Live grid snapshot captured while the display set store is still intact. */
+  private latestGrid: SerializedGrid | null = null;
+  private gridUnsubscriptions: Array<{ unsubscribe: () => void }> = [];
 
   constructor({ servicesManager, configuration = {} }) {
     super(StatePersistenceService.EVENTS);
@@ -68,12 +71,52 @@ export default class StatePersistenceService extends PubSubService {
   /**
    * Called by the services manager on mode entry (before the extension's own
    * `onModeEnter`). Caches the mode discriminator while the URL is still the
-   * mode route. `onModeExit` runs later, after the URL has changed to the
-   * worklist `/`, so reading the URL there would yield an empty discriminator
-   * and the storage key would not match the one used at capture.
+   * mode route, and starts capturing a live grid snapshot. Both are needed at
+   * `onModeExit`, which runs after the URL has changed to the worklist `/` and
+   * after the cornerstone extension has cleared the display set store — so
+   * neither the modeId nor the SeriesInstanceUIDs can be read reliably there.
    */
   public onModeEnter(): void {
     this.currentModeId = resolveModeId();
+    this.refreshGridSnapshot();
+    this.startGridSnapshotSubscription();
+  }
+
+  /**
+   * Serializes the current grid while the display set store is still intact.
+   * At `onModeExit` the cornerstone extension's `clearCacheData()` has already
+   * wiped the display set store, so SeriesInstanceUIDs can no longer be
+   * resolved from `displaySetInstanceUIDs` — keep a fresh in-memory snapshot
+   * instead and refresh it on every grid change.
+   */
+  private refreshGridSnapshot(): void {
+    const { viewportGridService, displaySetService } = this.servicesManager?.services ?? {};
+    this.latestGrid = captureGrid(viewportGridService, displaySetService);
+  }
+
+  private startGridSnapshotSubscription(): void {
+    this.gridUnsubscriptions.forEach(subscription => subscription.unsubscribe());
+    this.gridUnsubscriptions = [];
+
+    const viewportGridService = this.servicesManager?.services?.viewportGridService;
+    if (!viewportGridService?.subscribe || !viewportGridService.EVENTS) {
+      return;
+    }
+
+    // Refresh the snapshot on any grid change. The active viewport only
+    // broadcasts ACTIVE_VIEWPORT_ID_CHANGED (not GRID_STATE_CHANGED), so it
+    // must be subscribed separately — otherwise the captured active viewport
+    // stays stale from the last layout/series change.
+    const events = [
+      viewportGridService.EVENTS.GRID_STATE_CHANGED,
+      viewportGridService.EVENTS.ACTIVE_VIEWPORT_ID_CHANGED,
+    ].filter(Boolean);
+
+    for (const event of events) {
+      this.gridUnsubscriptions.push(
+        viewportGridService.subscribe(event, () => this.refreshGridSnapshot())
+      );
+    }
   }
 
   resolveModeId(): string {
@@ -104,14 +147,28 @@ export default class StatePersistenceService extends PubSubService {
     }
 
     const key = this.buildKey();
-    const viewportGridService = this.servicesManager?.services?.viewportGridService;
+    const { viewportGridService, displaySetService } = this.servicesManager?.services ?? {};
+
+    const grid = this.latestGrid ?? captureGrid(viewportGridService, displaySetService);
+
+    // The grid state is still intact at onModeExit (its service reset runs after
+    // extension hooks), but the continuous snapshot may hold a stale
+    // activeViewportId: ACTIVE_VIEWPORT_ID_CHANGED is broadcast on a macrotask
+    // that can race the React re-render, so the snapshot read could see the old
+    // focus. Refresh just the activeViewportId from the live grid state.
+    if (grid) {
+      const liveActiveViewportId = viewportGridService?.getState?.()?.activeViewportId;
+      if (liveActiveViewportId) {
+        grid.activeViewportId = liveActiveViewportId;
+      }
+    }
 
     const record = {
       version: SCHEMA_VERSION,
       savedAt: Date.now(),
       modeId: this.resolveModeId(),
       studyInstanceUIDs,
-      grid: captureGrid(viewportGridService),
+      grid,
       ...(await this.registry.capture({ servicesManager: this.servicesManager })),
     };
 
@@ -132,9 +189,9 @@ export default class StatePersistenceService extends PubSubService {
       return false;
     }
 
-    const viewportGridService = this.servicesManager?.services?.viewportGridService;
+    const { viewportGridService, displaySetService } = this.servicesManager?.services ?? {};
     if (record.grid) {
-      await restoreGrid(viewportGridService, record.grid);
+      await restoreGrid(viewportGridService, displaySetService, record.grid);
     }
 
     await this.registry.restore(record, { servicesManager: this.servicesManager });

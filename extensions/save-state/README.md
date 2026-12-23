@@ -9,6 +9,9 @@ Phase 0 (foundations & spike): the extension skeleton, an IndexedDB storage
 adapter (`idb@7`), the `StatePersistenceService` orchestrator, a per-domain
 `captureRegistry`, and a grid-layout capture/restore spike.
 
+Phase 1 (viewport grid layout & active viewport): grid layout + per-viewport
+geometry + series re-mapping (by `SeriesInstanceUID`) + active viewport restore.
+
 ## Storage key
 
 ```
