@@ -53,6 +53,9 @@
     },
     {
       "packageName": "@ohif/extension-ultrasound-pleura-bline"
+    },
+    {
+      "packageName": "@ohif/extension-save-state"
     }
   ],
   "modes": [

@@ -1,0 +1,21 @@
+# @ohif/extension-save-state
+
+Persists and restores the user's viewer state (grid layout, presentation,
+measurements, and segmentation) locally in IndexedDB.
+
+## Status
+
+Phase 0 (foundations & spike): the extension skeleton, an IndexedDB storage
+adapter (`idb@7`), the `StatePersistenceService` orchestrator, a per-domain
+`captureRegistry`, and a grid-layout capture/restore spike.
+
+## Storage key
+
+```
+{SCHEMA_VERSION}:{scope}:{modeId}:{sortedStudyInstanceUIDs.join('|')}
+```
+
+- `scope` = `user.profile.sub` → `user.profile.preferred_username` → `''`
+- `modeId` = URL `routeName` (first path segment)
+
+See `VIEWER_STATE_PERSISTENCE_PLAN.md` at the repo root for the full plan.
