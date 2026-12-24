@@ -16,6 +16,11 @@ Phase 2 (per-viewport presentation — camera + VOI): capture/restore zoom, pan,
 scroll/index and window/level/colormap per viewport (keyed by `positionId`, LUT
 re-keyed by `SeriesInstanceUID`), captured continuously on camera/VOI events.
 
+Phase 3 (measurements): capture `measurementService.getMeasurements()` (stripping
+functions/source) and restore via `addRawMeasurement`, re-mapping the session-local
+`referencedImageId` by `SeriesInstanceUID` + `SOPInstanceUID`; captured continuously
+on measurement events.
+
 ## Storage key
 
 ```

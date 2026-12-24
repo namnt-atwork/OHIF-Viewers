@@ -10,6 +10,11 @@ import {
   restorePresentations,
   type SerializedPresentations,
 } from '../serialize/presentations';
+import {
+  captureMeasurements,
+  restoreMeasurements,
+  type SerializedMeasurements,
+} from '../serialize/measurements';
 
 export const SCHEMA_VERSION = 1;
 
@@ -54,10 +59,15 @@ export default class StatePersistenceService extends PubSubService {
   private gridUnsubscriptions: Array<{ unsubscribe: () => void }> = [];
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly persistDelayMs: number;
+  /** While true, debounced persists are skipped (initial load / restore window). */
+  private suppressPersist = false;
   /** Live per-viewport presentation snapshot (camera + VOI). */
   private latestPresentations: SerializedPresentations | null = null;
   private presentationRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly presentationRestoreDelayMs: number;
+  /** Live measurement snapshot. */
+  private latestMeasurements: SerializedMeasurements | null = null;
+  private measurementUnsubscriptions: Array<{ unsubscribe: () => void }> = [];
 
   constructor({ servicesManager, configuration = {} }) {
     super(StatePersistenceService.EVENTS);
@@ -93,8 +103,14 @@ export default class StatePersistenceService extends PubSubService {
    */
   public onModeEnter(): void {
     this.currentModeId = resolveModeId();
+    // Suppress the debounced persist while the mode boots: the snapshots are
+    // still empty and a write here would clobber the saved record (especially
+    // for slow studies, where it fires before restore() reads the record).
+    this.suppressPersist = true;
     this.refreshGridSnapshot();
     this.startGridSnapshotSubscription();
+    this.refreshMeasurementsSnapshot();
+    this.startMeasurementSubscription();
   }
 
   /**
@@ -164,26 +180,38 @@ export default class StatePersistenceService extends PubSubService {
   }
 
   /**
-   * Applies saved presentations once the grid restore has re-created the
-   * viewports and they are ready again (the second VIEWPORTS_READY). A fixed
-   * setTimeout is too early/too late depending on study load time — applying
-   * before the images load gets the camera/VOI overwritten by the freshly
-   * loaded default (the "flicker" on first interaction).
+   * Applies saved presentations + measurements once the grid restore has
+   * re-created the viewports and they are ready again (the second VIEWPORTS_READY).
+   * A fixed setTimeout is too early/too late depending on study load time.
    */
-  private restorePresentationsAfterReady(presentations: SerializedPresentations): void {
+  private restoreAfterGridReady(record: Record<string, any>): void {
     const viewportGridService = this.servicesManager?.services?.viewportGridService;
     if (!viewportGridService?.subscribe || !viewportGridService.EVENTS?.VIEWPORTS_READY) {
       return;
     }
 
     const apply = () => {
-      const { cornerstoneViewportService, displaySetService } = this.servicesManager?.services ?? {};
-      restorePresentations(
-        viewportGridService,
-        cornerstoneViewportService,
-        displaySetService,
-        presentations
-      );
+      const { cornerstoneViewportService, measurementService, displaySetService } =
+        this.servicesManager?.services ?? {};
+      if (record.presentations) {
+        restorePresentations(
+          viewportGridService,
+          cornerstoneViewportService,
+          displaySetService,
+          record.presentations
+        );
+      }
+      if (record.measurements) {
+        restoreMeasurements(measurementService, displaySetService, record.measurements);
+      }
+
+      // Re-capture the restored state so the debounced write scheduled at
+      // onModeEnter (which captured empty snapshots) does not clobber the saved
+      // record with null measurements/presentations. addRawMeasurement broadcasts
+      // RAW_MEASUREMENT_ADDED (not MEASUREMENT_ADDED), so it would not otherwise
+      // refresh the measurement snapshot.
+      this.refreshGridSnapshot();
+      this.refreshMeasurementsSnapshot();
     };
 
     let subscription = viewportGridService.subscribe(
@@ -233,11 +261,48 @@ export default class StatePersistenceService extends PubSubService {
   }
 
   /**
+   * Serializes the current measurements while they are still intact. Measurements
+   * are cleared by MeasurementService.onModeExit (a SERVICE hook, after extension
+   * hooks), but on tab-close that never fires — so capture them continuously on
+   * measurement events instead.
+   */
+  private refreshMeasurementsSnapshot(): void {
+    const { measurementService } = this.servicesManager?.services ?? {};
+    this.latestMeasurements = captureMeasurements(measurementService);
+    this.schedulePersist();
+  }
+
+  private startMeasurementSubscription(): void {
+    this.measurementUnsubscriptions.forEach(subscription => subscription.unsubscribe());
+    this.measurementUnsubscriptions = [];
+
+    const measurementService = this.servicesManager?.services?.measurementService;
+    if (!measurementService?.subscribe || !measurementService.EVENTS) {
+      return;
+    }
+
+    const events = [
+      measurementService.EVENTS.MEASUREMENT_ADDED,
+      measurementService.EVENTS.MEASUREMENT_UPDATED,
+      measurementService.EVENTS.MEASUREMENT_REMOVED,
+    ].filter(Boolean);
+
+    for (const event of events) {
+      this.measurementUnsubscriptions.push(
+        measurementService.subscribe(event, () => this.refreshMeasurementsSnapshot())
+      );
+    }
+  }
+
+  /**
    * Schedules a debounced write of the current snapshot. This is the PRIMARY
    * save trigger: state is persisted continuously during interaction, so it
    * survives a tab close (where `onModeExit` never fires).
    */
   private schedulePersist(): void {
+    if (this.suppressPersist) {
+      return;
+    }
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
     }
@@ -327,6 +392,7 @@ export default class StatePersistenceService extends PubSubService {
       studyInstanceUIDs,
       grid,
       presentations: this.latestPresentations,
+      measurements: this.latestMeasurements,
       ...(await this.registry.capture({ servicesManager: this.servicesManager })),
     };
 
@@ -344,6 +410,7 @@ export default class StatePersistenceService extends PubSubService {
     const key = this.buildKey();
     const record = await this.storageAdapter.get<Record<string, any>>(key);
     if (!record) {
+      this.suppressPersist = false;
       return false;
     }
 
@@ -351,9 +418,13 @@ export default class StatePersistenceService extends PubSubService {
     if (record.grid) {
       await restoreGrid(viewportGridService, displaySetService, record.grid);
     }
-    if (record.presentations) {
-      this.restorePresentationsAfterReady(record.presentations);
+    if (record.presentations || record.measurements) {
+      this.restoreAfterGridReady(record);
     }
+
+    // Re-enable the debounced persist now that the saved state has been read and
+    // the (empty) boot-time snapshots can no longer clobber it.
+    this.suppressPersist = false;
 
     await this.registry.restore(record, { servicesManager: this.servicesManager });
     this._broadcastEvent(StatePersistenceService.EVENTS.STATE_RESTORED, { key });

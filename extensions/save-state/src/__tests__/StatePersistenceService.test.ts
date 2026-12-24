@@ -282,20 +282,18 @@ describe('StatePersistenceService', () => {
   });
 
   describe('continuous persistence', () => {
-    it('persists the snapshot debounced after a grid change', async () => {
+    it('does not persist during the boot window (suppressed)', async () => {
       jest.useFakeTimers();
       try {
         window.history.pushState({}, '', '/viewer/DICOMWeb');
         const { service, adapter } = createService();
 
-        service.onModeEnter(); // refreshGridSnapshot -> schedulePersist (300ms)
-
-        // No write yet — still inside the debounce window.
-        await expect(adapter.getKeys()).resolves.toEqual([]);
+        service.onModeEnter(); // suppressPersist = true (empty snapshots)
 
         await jest.advanceTimersByTimeAsync(400);
 
-        await expect(adapter.getKeys()).resolves.toHaveLength(1);
+        // No write during the boot window — a write here would clobber the saved record.
+        await expect(adapter.getKeys()).resolves.toEqual([]);
       } finally {
         jest.useRealTimers();
       }
