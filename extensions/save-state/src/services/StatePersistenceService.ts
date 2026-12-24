@@ -5,6 +5,11 @@ import { CaptureRegistry } from '../registry/captureRegistry';
 import { resolveScope } from '../utils/resolveScope';
 import { resolveModeId } from '../utils/resolveModeId';
 import { captureGrid, restoreGrid, type SerializedGrid } from '../serialize/grid';
+import {
+  capturePresentations,
+  restorePresentations,
+  type SerializedPresentations,
+} from '../serialize/presentations';
 
 export const SCHEMA_VERSION = 1;
 
@@ -49,6 +54,10 @@ export default class StatePersistenceService extends PubSubService {
   private gridUnsubscriptions: Array<{ unsubscribe: () => void }> = [];
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly persistDelayMs: number;
+  /** Live per-viewport presentation snapshot (camera + VOI). */
+  private latestPresentations: SerializedPresentations | null = null;
+  private presentationRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly presentationRestoreDelayMs: number;
 
   constructor({ servicesManager, configuration = {} }) {
     super(StatePersistenceService.EVENTS);
@@ -56,7 +65,9 @@ export default class StatePersistenceService extends PubSubService {
     this.storageAdapter = configuration.storageAdapter ?? new IndexedDbAdapter();
     this.registry = new CaptureRegistry();
     this.persistDelayMs = configuration.persistDelayMs ?? 300;
+    this.presentationRestoreDelayMs = configuration.presentationRestoreDelayMs ?? 3000;
     this.bindPageLifecycleHandlers();
+    this.bindPresentationListeners();
   }
 
   getStorageAdapter(): StateStorageAdapter {
@@ -96,7 +107,104 @@ export default class StatePersistenceService extends PubSubService {
   private refreshGridSnapshot(): void {
     const { viewportGridService, displaySetService } = this.servicesManager?.services ?? {};
     this.latestGrid = captureGrid(viewportGridService, displaySetService);
+    this.refreshPresentationsSnapshot();
+  }
+
+  /**
+   * Serializes the current per-viewport presentations (camera + VOI) while the
+   * cornerstone viewports are alive. Presentations are not part of the grid and
+   * are cleared by cornerstone's extension onModeExit, so they must be captured
+   * continuously (grid changes + camera/VOI events), never at onModeExit.
+   */
+  private refreshPresentationsSnapshot(): void {
+    const { viewportGridService, cornerstoneViewportService, displaySetService } =
+      this.servicesManager?.services ?? {};
+    this.latestPresentations = capturePresentations(
+      viewportGridService,
+      cornerstoneViewportService,
+      displaySetService
+    );
     this.schedulePersist();
+  }
+
+  /**
+   * Debounced presentation refresh: CAMERA_MODIFIED / VOI_MODIFIED fire on every
+   * frame during pan/zoom/window, so throttle the snapshot read.
+   */
+  private schedulePresentationRefresh(): void {
+    if (this.presentationRefreshTimer) {
+      clearTimeout(this.presentationRefreshTimer);
+    }
+    this.presentationRefreshTimer = setTimeout(() => {
+      this.presentationRefreshTimer = null;
+      this.refreshPresentationsSnapshot();
+    }, 200);
+  }
+
+  /**
+   * Listens to cornerstone's document-level camera/VOI events so the
+   * presentation snapshot refreshes when the user pans/zooms/windows (these do
+   * not fire GRID_STATE_CHANGED). The save-state extension is decoupled from
+   * cornerstone, so these use the stable event-name strings.
+   */
+  private bindPresentationListeners(): void {
+    if (typeof document === 'undefined') {
+      return;
+    }
+    document.addEventListener(
+      'CORNERSTONE_CAMERA_MODIFIED',
+      () => this.schedulePresentationRefresh(),
+      true
+    );
+    document.addEventListener(
+      'CORNERSTONE_VOI_MODIFIED',
+      () => this.schedulePresentationRefresh(),
+      true
+    );
+  }
+
+  /**
+   * Applies saved presentations once the grid restore has re-created the
+   * viewports and they are ready again (the second VIEWPORTS_READY). A fixed
+   * setTimeout is too early/too late depending on study load time — applying
+   * before the images load gets the camera/VOI overwritten by the freshly
+   * loaded default (the "flicker" on first interaction).
+   */
+  private restorePresentationsAfterReady(presentations: SerializedPresentations): void {
+    const viewportGridService = this.servicesManager?.services?.viewportGridService;
+    if (!viewportGridService?.subscribe || !viewportGridService.EVENTS?.VIEWPORTS_READY) {
+      return;
+    }
+
+    const apply = () => {
+      const { cornerstoneViewportService, displaySetService } = this.servicesManager?.services ?? {};
+      restorePresentations(
+        viewportGridService,
+        cornerstoneViewportService,
+        displaySetService,
+        presentations
+      );
+    };
+
+    let subscription = viewportGridService.subscribe(
+      viewportGridService.EVENTS.VIEWPORTS_READY,
+      () => {
+        subscription?.unsubscribe();
+        subscription = null;
+        apply();
+      }
+    );
+
+    // Fallback for when the restored layout is identical to the HP's, so no
+    // second VIEWPORTS_READY fires (same layout hash). Generous delay so the
+    // normal path above wins first.
+    setTimeout(() => {
+      if (subscription) {
+        subscription.unsubscribe();
+        subscription = null;
+        apply();
+      }
+    }, this.presentationRestoreDelayMs);
   }
 
   private startGridSnapshotSubscription(): void {
@@ -218,6 +326,7 @@ export default class StatePersistenceService extends PubSubService {
       modeId: this.resolveModeId(),
       studyInstanceUIDs,
       grid,
+      presentations: this.latestPresentations,
       ...(await this.registry.capture({ servicesManager: this.servicesManager })),
     };
 
@@ -241,6 +350,9 @@ export default class StatePersistenceService extends PubSubService {
     const { viewportGridService, displaySetService } = this.servicesManager?.services ?? {};
     if (record.grid) {
       await restoreGrid(viewportGridService, displaySetService, record.grid);
+    }
+    if (record.presentations) {
+      this.restorePresentationsAfterReady(record.presentations);
     }
 
     await this.registry.restore(record, { servicesManager: this.servicesManager });

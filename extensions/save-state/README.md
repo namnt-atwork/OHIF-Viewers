@@ -12,6 +12,10 @@ adapter (`idb@7`), the `StatePersistenceService` orchestrator, a per-domain
 Phase 1 (viewport grid layout & active viewport): grid layout + per-viewport
 geometry + series re-mapping (by `SeriesInstanceUID`) + active viewport restore.
 
+Phase 2 (per-viewport presentation — camera + VOI): capture/restore zoom, pan,
+scroll/index and window/level/colormap per viewport (keyed by `positionId`, LUT
+re-keyed by `SeriesInstanceUID`), captured continuously on camera/VOI events.
+
 ## Storage key
 
 ```

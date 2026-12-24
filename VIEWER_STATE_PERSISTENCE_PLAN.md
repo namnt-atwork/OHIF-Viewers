@@ -267,22 +267,32 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
 **Implementation:**
 
 - `serialize/presentations.ts`: serialize `getPresentations(viewportId)` →
-  `{ positionPresentation, lutPresentation }` per viewport.
-- **Capture continuously:** subscribe to `usePositionPresentationStore` /
-  `useLutPresentationStore` (zustand `subscribe`) and cornerstone presentation events, and
-  debounce-snapshot while the viewport is alive. Do **not** capture at `onModeExit` —
-  cornerstone's extension hook clears these stores first (see §4).
-- Restore via the `IViewportBackend` API (`setPositionPresentation` / `setLutPresentation`),
-  branching for **native (Next)** vs **legacy** backends.
+  `{ positionPresentation, lutPresentation }` per viewport, keyed by `positionId`.
+  LUT `properties` are re-keyed from `displaySetInstanceUID` → `SeriesInstanceUID` at capture
+  (and back at restore) so the record does not depend on session-local UIDs.
+- **Capture continuously:** refresh on grid changes **and** on cornerstone's document-level
+  `CORNERSTONE_CAMERA_MODIFIED` / `CORNERSTONE_VOI_MODIFIED` (debounced ~200ms), so pan/zoom/WL
+  — which do not fire `GRID_STATE_CHANGED` — are captured. Never capture at `onModeExit`
+  (cornerstone's extension hook clears these first — see §4).
+- Restore via `cornerstoneViewportService.setPresentations(...)` (which branches native/legacy
+  internally), applied once the grid restore has re-created the viewports (the second
+  `VIEWPORTS_READY`, with a fallback), followed by `getRenderingEngine().render()`.
 
 **Definition of Done — Phase 2:**
 
-- [ ] Zoom and pan restored (visually identical).
-- [ ] Scroll position / current image index restored (stack) and slice/position (volume).
-- [ ] Window/Level restored.
-- [ ] Colormap (e.g. inverted, PET, MPR colorbar) restored.
-- [ ] Works for stack, volume, and MPR viewports.
-- [ ] Native (Next) and legacy backends both verified.
+- [x] Zoom and pan restored (visually identical). *(verified; brief flicker — see note)*
+- [ ] Scroll position / current image index restored (stack) and slice/position (volume). *(not yet verified)*
+- [x] Window/Level restored. *(verified; brief flicker — see note)*
+- [ ] Colormap (e.g. inverted, PET, MPR colorbar) restored. *(not yet verified)*
+- [ ] Works for stack, volume, and MPR viewports. *(not yet verified)*
+- [ ] Native (Next) and legacy backends both verified. *(not yet verified)*
+
+> **Phase 2 known limitations (first pass):**
+> - A brief **flicker** remains on restore: the presentation is applied after the viewport's
+>   first render, so the default briefly shows. Fully eliminating it needs applying before the
+>   first render (loading gate / deeper viewport-lifecycle integration) — deferred to Phase 6.
+> - `positionPresentation.viewReference` is passed through as-is; session-local fields
+>   (`imageId`/`volumeId`) are not re-mapped (affects some volume/MPR cases).
 
 ---
 
