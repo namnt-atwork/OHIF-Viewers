@@ -15,6 +15,7 @@ import {
   restoreMeasurements,
   type SerializedMeasurements,
 } from '../serialize/measurements';
+import { captureUi, restoreUi, type SerializedUi } from '../serialize/ui';
 
 export const SCHEMA_VERSION = 1;
 
@@ -68,6 +69,10 @@ export default class StatePersistenceService extends PubSubService {
   /** Live measurement snapshot. */
   private latestMeasurements: SerializedMeasurements | null = null;
   private measurementUnsubscriptions: Array<{ unsubscribe: () => void }> = [];
+  /** Live UI snapshot (active tool + cine + synchronizers + HP stage). */
+  private latestUi: SerializedUi | null = null;
+  private uiRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private uiUnsubscriptions: Array<{ unsubscribe: () => void }> = [];
 
   constructor({ servicesManager, configuration = {} }) {
     super(StatePersistenceService.EVENTS);
@@ -111,6 +116,7 @@ export default class StatePersistenceService extends PubSubService {
     this.startGridSnapshotSubscription();
     this.refreshMeasurementsSnapshot();
     this.startMeasurementSubscription();
+    this.startUiSubscription();
   }
 
   /**
@@ -124,6 +130,7 @@ export default class StatePersistenceService extends PubSubService {
     const { viewportGridService, displaySetService } = this.servicesManager?.services ?? {};
     this.latestGrid = captureGrid(viewportGridService, displaySetService);
     this.refreshPresentationsSnapshot();
+    this.refreshUiSnapshot();
   }
 
   /**
@@ -203,6 +210,9 @@ export default class StatePersistenceService extends PubSubService {
       }
       if (record.measurements) {
         restoreMeasurements(measurementService, displaySetService, record.measurements);
+      }
+      if (record.ui) {
+        restoreUi(this.servicesManager?.services, record.ui);
       }
 
       // Re-capture the restored state so the debounced write scheduled at
@@ -292,6 +302,71 @@ export default class StatePersistenceService extends PubSubService {
         measurementService.subscribe(event, () => this.refreshMeasurementsSnapshot())
       );
     }
+  }
+
+  /**
+   * Serializes the current UI/ancillary state (active tool, cine, synchronizers,
+   * HP stage) while the services are alive. Cine and synchronizers are cleared
+   * by cornerstone's extension onModeExit and are unreliable there, so this
+   * snapshot is captured continuously (grid changes + cine/tool/synchronizer
+   * events) and never read at onModeExit.
+   */
+  private refreshUiSnapshot(): void {
+    this.latestUi = captureUi(this.servicesManager?.services);
+    this.schedulePersist();
+  }
+
+  /**
+   * Debounced UI refresh: cine toggles and tool activations can fire in bursts,
+   * so throttle the snapshot read.
+   */
+  private scheduleUiRefresh(): void {
+    if (this.uiRefreshTimer) {
+      clearTimeout(this.uiRefreshTimer);
+    }
+    this.uiRefreshTimer = setTimeout(() => {
+      this.uiRefreshTimer = null;
+      this.refreshUiSnapshot();
+    }, 200);
+  }
+
+  /**
+   * Listens for UI-state changes that do not fire GRID_STATE_CHANGED: cine
+   * (CINE_STATE_CHANGED) and tool activation (TOOL_ACTIVATED /
+   * PRIMARY_TOOL_ACTIVATED). Synchronizers have no service event, so they are
+   * re-read fresh at `capture()` instead of being subscribed here.
+   */
+  private startUiSubscription(): void {
+    this.uiUnsubscriptions.forEach(subscription => subscription.unsubscribe());
+    this.uiUnsubscriptions = [];
+
+    const { cineService, toolGroupService } = this.servicesManager?.services ?? {};
+
+    if (cineService?.subscribe && cineService.EVENTS?.CINE_STATE_CHANGED) {
+      this.uiUnsubscriptions.push(
+        cineService.subscribe(cineService.EVENTS.CINE_STATE_CHANGED, () =>
+          this.scheduleUiRefresh()
+        )
+      );
+    }
+
+    if (toolGroupService?.subscribe) {
+      const toolEvents = [
+        toolGroupService.EVENTS?.TOOL_ACTIVATED,
+        toolGroupService.EVENTS?.PRIMARY_TOOL_ACTIVATED,
+      ].filter(Boolean);
+      for (const event of toolEvents) {
+        this.uiUnsubscriptions.push(
+          toolGroupService.subscribe(event, () => this.scheduleUiRefresh())
+        );
+      }
+    }
+
+    // Synchronizer toggles (toolbar) do not emit a service event. Rather than
+    // importing the cornerstone extension's synchronizers store (which would
+    // couple this service to cornerstone), synchronizers are re-read fresh at
+    // `capture()` time from `syncGroupService` — they are still alive at every
+    // capture point (pagehide / onModeExit) unlike cine.
   }
 
   /**
@@ -385,6 +460,17 @@ export default class StatePersistenceService extends PubSubService {
       }
     }
 
+    // Synchronizers, active tool and HP stage are still intact at every capture
+    // point, so read them fresh (catching a toolbar synchronizer toggle that no
+    // grid/cine/tool event observed). Cine is cleared by cornerstone's extension
+    // onModeExit before this service's own onModeExit, so prefer the continuous
+    // snapshot for cine.
+    const freshUi = captureUi(this.servicesManager?.services);
+    const ui =
+      freshUi && this.latestUi
+        ? { ...freshUi, cine: this.latestUi.cine ?? freshUi.cine }
+        : (freshUi ?? this.latestUi);
+
     const record = {
       version: SCHEMA_VERSION,
       savedAt: Date.now(),
@@ -393,6 +479,7 @@ export default class StatePersistenceService extends PubSubService {
       grid,
       presentations: this.latestPresentations,
       measurements: this.latestMeasurements,
+      ui,
       ...(await this.registry.capture({ servicesManager: this.servicesManager })),
     };
 
@@ -418,7 +505,7 @@ export default class StatePersistenceService extends PubSubService {
     if (record.grid) {
       await restoreGrid(viewportGridService, displaySetService, record.grid);
     }
-    if (record.presentations || record.measurements) {
+    if (record.presentations || record.measurements || record.ui) {
       this.restoreAfterGridReady(record);
     }
 

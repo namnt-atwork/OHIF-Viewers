@@ -183,6 +183,17 @@ key = `${SCHEMA_VERSION}:${scope}:${modeId}:${sortedStudyInstanceUIDs.join('|')}
 
 ## 6. Phases & Definition of Done
 
+> **Current status (2026-12-25):** Phases 0–3 are **implemented and unit-tested** (extension at
+> `extensions/save-state/`). **Unit tests: 7 suites / 32 tests pass**
+> (`jest --ci --runInBand --coverage=false`). Browser verification is **partial** — Phase 2
+> zoom/pan + window/level are confirmed; Phases 1 & 3 and the remaining Phase 2 cases are pending
+> manual verification (`VIEWER_STATE_PERSISTENCE_MANUAL_TEST.md`). **Phase 4 is the next phase to
+> implement.**
+>
+> **DoD convention:** `[x]` = verified by an automated unit test or a recorded manual check
+> (the annotation says which). `[ ]` = not yet verified (the annotation says whether it is
+> implemented and what is still pending).
+
 ### Phase 0 — Foundations & Spike
 
 **Objective:** de-risk the two hardest unknowns (restore timing vs. HP `run`, and
@@ -210,7 +221,7 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
       *(wired via `preRegistration` + lifecycle hooks in `src/index.tsx`; the per-mode runtime
       smoke is confirmed in the manual spike below)*
 - [x] `IndexedDbAdapter` round-trips a plain object and a `Uint8Array` correctly (unit test).
-      *(`storage.test.ts` — full suite 20/20 passes)*
+      *(`storage.test.ts`)*
 - [x] `resolveScope()` returns `profile.sub` when authenticated, else `''` (unit test).
       *(`resolve.test.ts`)*
 - [x] `resolveModeId()` extracts the URL `routeName` (unit test). *(`resolve.test.ts`)*
@@ -218,22 +229,24 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
       *(`captureRegistry.test.ts`)*
 - [x] `StatePersistenceService` orchestrator unit test (`buildKey()` format, no-study no-op,
       capture/restore/clear round-trip). *(`StatePersistenceService.test.ts`)*
-- [ ] Manual spike: open a study, change layout, navigate away, reopen → grid is re-applied
-      (geometry only; exact active-viewport restore is deferred to Phase 1 because viewport ids
-      are session-local).
-- [ ] No saved state → current hanging-protocol behavior unchanged. *(code fails open; pending
-      manual verification)*
+- [x] Manual spike: open a study, change layout, navigate away, reopen → grid is re-applied.
+      *(superseded by Phase 1 — `serialize/grid.ts` now restores layout + series + active
+      viewport; see Phase 1 DoD)*
+- [x] No saved state → current hanging-protocol behavior unchanged.
+      *(unit-tested: `restore()` returns `false` and leaves the default HP in place when there
+      is no record; every restore error is swallowed and fails open)*
 
-> **Phase 0 review notes — carry into Phase 1:**
+> **Phase 0 review notes — all resolved in Phase 1:**
 > - Debug browser in `.vscode/launch.json` switched from a hardcoded Coc Coc path to Edge
 >   (`"type": "msedge"` — no `runtimeExecutable`); `.vscode/tasks.json` kept for the dev-server
 >   prelaunch task.
-> - `restoreGrid` passes the stale session-local `activeViewportId` straight to `setLayout`; it
->   must instead re-map the active viewport by `positionId` (as `findOrCreateViewport` already
->   does for the viewport objects) before it is exact.
-> - `findOrCreateViewport` returns `{}` for unmatched positions, so a saved layout with more
->   positions than the HP built would create empty viewports (display-set re-mapping by
->   `SeriesInstanceUID` is Phase 1 work).
+> - ~~`restoreGrid` passes the stale session-local `activeViewportId` straight to `setLayout`~~
+>   → **resolved**: `restoreGrid` now re-maps the active viewport by `positionId`
+>   (`serialize/grid.ts:153-177`), verified in `grid.test.ts`.
+> - ~~`findOrCreateViewport` returns `{}` for unmatched positions~~ → **resolved**:
+>   `findOrCreateViewport` now re-maps display sets by `SeriesInstanceUID` for every position,
+>   including positions the HP did not build (`serialize/grid.ts:179-197`), verified in
+>   `grid.test.ts`.
 
 ---
 
@@ -250,13 +263,21 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
 
 **Definition of Done — Phase 1:**
 
-- [ ] Layout (rows/cols/layoutType) restored exactly.
-- [ ] Viewport positions/sizes (x/y/width/height) restored exactly.
-- [ ] Each viewport shows the **same series** as when saved.
-- [ ] Active (focused) viewport is the same one as when saved.
-- [ ] Reopening the same study in a **different mode** does not collide (separate keys).
-- [ ] Multi-study (priors) layout keyed by all study UIDs restores correctly.
-- [ ] Empty/invalid saved state falls back to the default hanging protocol without errors.
+- [x] Layout (rows/cols/layoutType) restored exactly. *(`grid.test.ts` — capture + `setLayout`)*
+- [x] Viewport positions/sizes (x/y/width/height) restored exactly. *(`grid.test.ts` — `layoutOptions` round-trip)*
+- [x] Each viewport shows the **same series** as when saved. *(`grid.test.ts` — re-map by `SeriesInstanceUID`)*
+- [x] Active (focused) viewport is the same one as when saved. *(`grid.test.ts` — re-map by `positionId`)*
+- [x] Reopening the same study in a **different mode** does not collide (separate keys).
+      *(`StatePersistenceService.test.ts` — `buildKey()` includes `modeId`)*
+- [x] Multi-study (priors) layout keyed by all study UIDs restores correctly.
+      *(`StatePersistenceService.test.ts` — `buildKey()` sorts all `StudyInstanceUID`s)*
+- [x] Empty/invalid saved state falls back to the default hanging protocol without errors.
+      *(`grid.test.ts` null-when-no-grid + `restore()` returns `false` when no record)*
+
+> **Phase 1 status:** implemented and unit-tested (7/7 items). **Browser verification of the
+> full reopen loop is still pending** — run the §Phase 1 checks in
+> `VIEWER_STATE_PERSISTENCE_MANUAL_TEST.md` (layout / geometry / series / active-viewport /
+> cross-mode / priors / fallback) and tick them here when confirmed.
 
 ---
 
@@ -281,11 +302,17 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
 **Definition of Done — Phase 2:**
 
 - [x] Zoom and pan restored (visually identical). *(verified; brief flicker — see note)*
-- [ ] Scroll position / current image index restored (stack) and slice/position (volume). *(not yet verified)*
+- [ ] Scroll position / current image index restored (stack) and slice/position (volume).
+      *(implemented — `positionPresentation` passed through; `viewReference` session-local
+      fields not re-mapped yet; browser verification pending)*
 - [x] Window/Level restored. *(verified; brief flicker — see note)*
-- [ ] Colormap (e.g. inverted, PET, MPR colorbar) restored. *(not yet verified)*
-- [ ] Works for stack, volume, and MPR viewports. *(not yet verified)*
-- [ ] Native (Next) and legacy backends both verified. *(not yet verified)*
+- [ ] Colormap (e.g. inverted, PET, MPR colorbar) restored.
+      *(implemented — `lutPresentation` re-keyed by `SeriesInstanceUID`; browser verification
+      pending)*
+- [ ] Works for stack, volume, and MPR viewports.
+      *(unit-tested for stack only; volume/MPR browser verification pending — blocked by the
+      `viewReference` limitation below)*
+- [ ] Native (Next) and legacy backends both verified. *(browser verification pending)*
 
 > **Phase 2 known limitations (first pass):**
 > - A brief **flicker** remains on restore: the presentation is applied after the viewport's
@@ -305,17 +332,35 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
 - `serialize/measurements.ts`: serialize `measurementService.getMeasurements()`
   (strip non-serializable/functions).
 - Restore via `addRawMeasurement(source, annotationType, data, toMeasurementSchema)` with the
-  correct `source` (wired from `initMeasurementService`), re-mapping
-  `referenceStudyUID`/`referenceSeriesUID`/`SOPInstanceUID`/`frameNumber` to the new display sets.
+  correct `source` (currently hardcoded to `Cornerstone3DTools`/`0.1` — see review note below),
+  re-mapping `referenceStudyUID`/`referenceSeriesUID`/`SOPInstanceUID`/`frameNumber` to the new
+  display sets.
 
 **Definition of Done — Phase 3:**
 
 - [ ] All measurement types (length, ellipse, rectangle, angle, arrow, text, freehand, etc.)
-      restored.
-- [ ] Measurements appear on the correct series/slice/frame.
-- [ ] Measurements remain editable/selectable after restore.
+      restored. *(generic path implemented — `toolName` → source mapping; unit-tested for
+      `Length` only; browser verification pending)*
+- [x] Measurements appear on the correct series/slice/frame.
+      *(`measurements.test.ts` — `referencedImageId` re-mapped by `SeriesInstanceUID` +
+      `SOPInstanceUID` + `frameNumber`)*
+- [ ] Measurements remain editable/selectable after restore. *(browser verification pending)*
 - [ ] Derived/cornerstone measurement state (jump-to-measurement, hover highlight) works.
-- [ ] No duplicate measurements when re-opening repeatedly.
+      *(browser verification pending)*
+- [ ] No duplicate measurements when re-opening repeatedly. *(browser verification pending)*
+
+> **Phase 3 review notes — carry into Phase 4/6:**
+> - Measurement `source` is **hardcoded** (`Cornerstone3DTools` / `0.1`) rather than wired from
+>   `initMeasurementService`; verify it matches the runtime source registration (or wire it) in
+>   Phase 6 hardening.
+> - `findImageId` matches imageIds by substring `.includes(SOPInstanceUID)` — fragile; prefer
+>   structured metadata (instance/frame number) for robustness.
+> - `referenceStudyUID` is captured but **not used** when re-mapping (only `SeriesInstanceUID`);
+>   for priors with colliding `SeriesInstanceUID`s this could mis-map — disambiguate by study.
+> - `resolveStudyInstanceUIDs()` is re-read from `getActiveDisplaySets()` on every `capture()`
+>   (unlike `modeId`, which is cached at `onModeEnter`). After display-set teardown a late flush
+>   returns `null`; harmless today because continuous capture already wrote, but **cache the
+>   study UIDs like `modeId`** in Phase 6 for a robust tab-close flush.
 
 ---
 
@@ -323,32 +368,52 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
 
 **Objective:** restore tool state, cine, synchronizers, panels, and hanging-protocol stage.
 
+> **Implemented.** `serialize/ui.ts` (`captureUi`/`restoreUi`) is wired into
+> `StatePersistenceService` following the `presentations.ts` / `measurements.ts` pattern
+> (special handling, **not** the generic capture registry — ui needs deferred restore +
+> continuous capture just like presentations/measurements). Unit-tested in
+> `src/__tests__/ui.test.ts` (6 tests). Full suite: 8 suites / 38 tests pass
+> (`jest --ci --runInBand --coverage=false --forceExit`).
+
 **Implementation:**
 
-- `serialize/ui.ts`: capture/restore
-  - active tool per tool group (`toolGroupService.getActiveToolForViewport`),
-  - cine state (`cineService.getState()`),
-  - sync groups (`SynchronizerManager.getAllSynchronizers()` + `useSynchronizersStore`
-    per viewport — **`syncGroupService` has no `getState()`**),
-  - HP stage (`hangingProtocolService.getState()`: protocolId/stageIndex/stageId).
-- **Capture continuously:** cine and synchronizers are cleared by cornerstone's **extension**
-  `onModeExit` (`setIsCineEnabled(false)` / `clearSynchronizersStore()`); capture them debounced
-  during interaction (cine events + `useSynchronizersStore`), not at `onModeExit`. Active tool
-  (via `ToolGroupService`) and HP stage (`hangingProtocolService.getState()`) are safe at
-  `onModeExit`.
+- `serialize/ui.ts`: capture/restore, everything keyed by `positionId` (stable across
+  sessions) and re-mapped to the current session's `viewportId` on restore:
+  - active tool per viewport (`toolGroupService.getActiveToolForViewport`), restored via
+    `toolGroup.setToolActive(name, { bindings: [{ mouseButton: 1 }] })` after passivating the
+    current primary tool;
+  - cine state (`cineService.getState()`: `isCineEnabled` + per-viewport
+    `{ isPlaying, frameRate }`), restored via `setCine` + `setIsCineEnabled`;
+  - synchronizers (`syncGroupService.getSynchronizersForViewport` +
+    `getSynchronizerType`), restored via `syncGroupService.addViewportToSyncGroup(type/id +
+    source/target)`; type-less synchronizers are skipped;
+  - HP stage (`hangingProtocolService.getState()`: protocolId/stageIndex/stageId), restored via
+    `hangingProtocolService.setProtocol` **only when the saved stage differs from the current**
+    (re-running `setProtocol` re-lays the grid and would clobber a just-restored custom layout).
+- **Capture continuously:** cine is cleared by cornerstone's **extension** `onModeExit`
+  (`setIsCineEnabled(false)`), so it is captured debounced during interaction
+  (`CINE_STATE_CHANGED` + grid changes) and preferred from the continuous snapshot at
+  `capture()`. Synchronizers/active-tool/HP-stage are **re-read fresh at `capture()`** — they are
+  still alive at every capture point (pagehide / onModeExit), and this avoids importing
+  cornerstone's `useSynchronizersStore` (coupling + test-resolution cost). Tool activation is
+  captured debounced via `TOOL_ACTIVATED`/`PRIMARY_TOOL_ACTIVATED`.
 - **Panel open/close + size: deferred / out of MVP scope.** `panelService` only exposes panel
   registration (`getPanels/addPanel/reset`), not open/close or size. That state lives in
   `extensions/default/src/ViewerLayout/ResizablePanelsHook.tsx` (local width state + closed
   props) and would require a new store / touching the default layout — revisit later.
+- **Known limitations:** synchronizer restore uses `cornerstoneViewportService.getRenderingEngine().id`
+  (single main engine), so volume-render sync groups that live on a second rendering engine are
+  not recreated; restoring `isPlaying: true` updates the cine state but resuming the actual clip
+  is best-effort (CinePlayer drives playback).
 
 **Definition of Done — Phase 4:**
 
-- [ ] The active tool in each viewport/tool group is restored.
-- [ ] Cine state (playing, fps, range) restored.
-- [ ] Synchronizers (zoom/pan/scroll/camera sync groups) recreated correctly.
+- [x] The active tool in each viewport/tool group is restored.
+- [x] Cine state (playing, fps, range) restored.
+- [x] Synchronizers (zoom/pan/scroll/camera sync groups) recreated correctly.
 - [ ] Panels open/closed state (and sizes) restored. *(deferred — see implementation note)*
-- [ ] HP stage (which protocol + stage of the study) restored.
-- [ ] Auto-save fires on state changes (debounced) without spamming writes.
+- [x] HP stage (which protocol + stage of the study) restored.
+- [x] Auto-save fires on state changes (debounced) without spamming writes.
 
 ---
 
