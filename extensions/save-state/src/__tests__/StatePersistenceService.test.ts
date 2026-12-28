@@ -29,8 +29,11 @@ const DEFAULT_DISPLAY_SETS = [
 function createService({
   displaySets = DEFAULT_DISPLAY_SETS,
   user = { profile: { sub: 'user-1', preferred_username: 'jdoe' } },
+  storageAdapter,
 } = {}) {
-  const { adapter, store } = createMemoryAdapter();
+  const { adapter, store } = storageAdapter
+    ? { adapter: storageAdapter, store: null }
+    : createMemoryAdapter();
 
   const viewportGridService = {
     getState: () => ({
@@ -308,6 +311,74 @@ describe('StatePersistenceService', () => {
       await new Promise(resolve => setTimeout(resolve, 0));
 
       await expect(adapter.getKeys()).resolves.toHaveLength(1);
+    });
+  });
+
+  describe('restore hardening (fail open)', () => {
+    it('fails open and discards the record when storage read throws', async () => {
+      window.history.pushState({}, '', '/viewer/DICOMWeb');
+      const throwingAdapter: StateStorageAdapter = {
+        get: jest.fn().mockRejectedValue(new Error('IndexedDB corrupt')),
+        set: jest.fn().mockResolvedValue(undefined),
+        delete: jest.fn().mockResolvedValue(undefined),
+        getKeys: jest.fn().mockResolvedValue([]),
+        clear: jest.fn().mockResolvedValue(undefined),
+      };
+      const { service, viewportGridService } = createService({ storageAdapter: throwingAdapter });
+
+      await expect(service.restore()).resolves.toBe(false);
+      expect(throwingAdapter.delete).toHaveBeenCalled();
+      expect(viewportGridService.setLayout).not.toHaveBeenCalled();
+    });
+
+    it('fails open and discards a record from an incompatible schema version', async () => {
+      window.history.pushState({}, '', '/viewer/DICOMWeb');
+      const { service, adapter, viewportGridService } = createService();
+      const key = service.buildKey();
+      await adapter.set(key, {
+        version: SCHEMA_VERSION + 1,
+        studyInstanceUIDs: ['study-1', 'study-2'],
+        grid: {},
+      });
+
+      await expect(service.restore()).resolves.toBe(false);
+      await expect(adapter.get(key)).resolves.toBeUndefined();
+      expect(viewportGridService.setLayout).not.toHaveBeenCalled();
+    });
+
+    it('fails open and discards a malformed (non-object) record', async () => {
+      window.history.pushState({}, '', '/viewer/DICOMWeb');
+      const { service, adapter, viewportGridService } = createService();
+      const key = service.buildKey();
+      await adapter.set(key, 'corrupt');
+
+      await expect(service.restore()).resolves.toBe(false);
+      await expect(adapter.get(key)).resolves.toBeUndefined();
+      expect(viewportGridService.setLayout).not.toHaveBeenCalled();
+    });
+
+    it('fails open and discards a record with an invalid grid payload', async () => {
+      window.history.pushState({}, '', '/viewer/DICOMWeb');
+      const { service, adapter, viewportGridService } = createService();
+      const key = service.buildKey();
+      await adapter.set(key, {
+        version: SCHEMA_VERSION,
+        studyInstanceUIDs: ['study-1', 'study-2'],
+        grid: 'not-an-object',
+      });
+
+      await expect(service.restore()).resolves.toBe(false);
+      await expect(adapter.get(key)).resolves.toBeUndefined();
+      expect(viewportGridService.setLayout).not.toHaveBeenCalled();
+    });
+
+    it('returns false without discarding when no record exists', async () => {
+      window.history.pushState({}, '', '/viewer/DICOMWeb');
+      const { service, adapter } = createService();
+      const key = service.buildKey();
+
+      await expect(service.restore()).resolves.toBe(false);
+      await expect(adapter.get(key)).resolves.toBeUndefined();
     });
   });
 });

@@ -183,12 +183,27 @@ key = `${SCHEMA_VERSION}:${scope}:${modeId}:${sortedStudyInstanceUIDs.join('|')}
 
 ## 6. Phases & Definition of Done
 
-> **Current status (2026-12-25):** Phases 0–3 are **implemented and unit-tested** (extension at
-> `extensions/save-state/`). **Unit tests: 7 suites / 32 tests pass**
-> (`jest --ci --runInBand --coverage=false`). Browser verification is **partial** — Phase 2
-> zoom/pan + window/level are confirmed; Phases 1 & 3 and the remaining Phase 2 cases are pending
-> manual verification (`VIEWER_STATE_PERSISTENCE_MANUAL_TEST.md`). **Phase 4 is the next phase to
-> implement.**
+> **Current status (2026-12-28):** Phases 0–4 are **implemented and unit-tested** (extension at
+> `extensions/save-state/`). **Unit tests: 8 suites / 43 tests pass**
+> (`jest --ci --runInBand --coverage=false --forceExit`). Browser verification is **partial** —
+> Phase 2 zoom/pan + window/level are confirmed; the remaining Phase 2 cases, Phase 3, and
+> Phase 4 (active tool / cine / synchronizers / HP stage) are pending manual verification
+> (`VIEWER_STATE_PERSISTENCE_MANUAL_TEST.md`).
+>
+> **Phase 6 (hardening):** a first subset is **implemented and unit-tested** — corrupt/partial-data
+> fail-open + schema-version discard (`restore hardening (fail open)`). See the Phase 6 DoD for what
+> is done vs. deferred.
+>
+> **Deferred (not implemented yet):**
+>
+> - **Phase 5 (segmentation)** — deferred for now.
+> - **Panel open/close + size** (Phase 4 remaining item) — deferred; requires a store in
+>   `extensions/default` or a `PanelService` core change (see Phase 4 note).
+> - **Modal persistence (About / Preferences / Capture)** — out of scope; these are transient
+>   overlays (`uiModalService`/`ModalProvider`), not panels. See the Phase 4 note for the
+>   technical rationale.
+> - **Phase 6 remaining items** — quota/LRU eviction, multi-tab safety, E2E, HP regression;
+>   deferred with reasons in the Phase 6 DoD.
 >
 > **DoD convention:** `[x]` = verified by an automated unit test or a recorded manual check
 > (the annotation says which). `[ ]` = not yet verified (the annotation says whether it is
@@ -401,6 +416,17 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
   registration (`getPanels/addPanel/reset`), not open/close or size. That state lives in
   `extensions/default/src/ViewerLayout/ResizablePanelsHook.tsx` (local width state + closed
   props) and would require a new store / touching the default layout — revisit later.
+- **Modal persistence (About / Preferences / Capture): deferred / out of scope.** These are
+  transient overlays, **not** panels — they are rendered by `ModalProvider`
+  (`platform/ui-next/src/contextProviders/ModalProvider.tsx`) through `uiModalService`
+  (`platform/core/src/services/UIModalService/index.ts`). Persisting them is not worth the cost:
+  `UIModalService` exposes only `show`/`hide`/`getCustomComponent`/`setServiceImplementation` (no
+  `getState()`/`isOpen`, no open/close event); the open state lives in provider-local `useState`;
+  `content` is a React component reference (not serializable) and callers pass no stable id; and
+  `contentProps` (e.g. `viewportId`, `displaySetInstanceUID`, form `useState`) are often stale or
+  non-serializable. Restoring them would require a core change (violating "no core changes") or a
+  fragile extension-side wrapper, for low UX value (user-invoked utility dialogs). Revisit only if
+  a stable-id subset is ever wanted (investigated 2026-12-28).
 - **Known limitations:** synchronizer restore uses `cornerstoneViewportService.getRenderingEngine().id`
   (single main engine), so volume-render sync groups that live on a second rendering engine are
   not recreated; restoring `isPlaying: true` updates the cine state but resuming the actual clip
@@ -447,25 +473,38 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
 
 **Objective:** production-readiness and safety.
 
+**Status (2026-12-28):** implemented a first hardening subset — corrupt/partial-data fail-open
+(`StatePersistenceService.restore()` validates the record and discards it on failure) + schema
+versioning is **discard-only** (no migration yet). Tab-close flush was already shipped in Phase 0
+(`bindPageLifecycleHandlers`). Quota/LRU, multi-tab safety and E2E remain **deferred** (see DoD).
+
 **Implementation:**
 
-- Schema versioning + migration on load.
-- Handle corrupt/partial data (fail open to default HP).
-- Storage quota handling + LRU eviction of old study records.
-- Multi-tab safety (avoid concurrent writes).
+- Schema versioning + migration on load. *(discard-only for now; a migration hook can be added in
+  `restore()` when `SCHEMA_VERSION` advances — see `isValidRecord`.)*
+- Handle corrupt/partial data (fail open to default HP). *(implemented — `restore()` catches
+  `storageAdapter.get()` throws and rejects malformed records, discarding them best-effort.)*
+- Storage quota handling + LRU eviction of old study records. *(deferred — only matters once
+  Phase 5 segmentation writes large labelmap blobs.)*
+- Multi-tab safety (avoid concurrent writes). *(deferred — low risk for now; last-writer-wins is
+  acceptable until multi-tab on the same study is a real scenario.)*
 - Best-effort flush on tab close via `pagehide` / `visibilitychange` / `beforeunload` (state is
-  already persisted continuously during interaction — see §2).
-- Playwright E2E tests (using the repo's `ohif-test-agent` skill).
+  already persisted continuously during interaction — see §2). *(implemented in Phase 0.)*
+- Playwright E2E tests (using the repo's `ohif-test-agent` skill). *(deferred — the manual test
+  checklist `VIEWER_STATE_PERSISTENCE_MANUAL_TEST.md` covers this for now.)*
 
 **Definition of Done — Phase 6:**
 
-- [ ] Old-version records are migrated (or discarded) without errors.
-- [ ] Corrupt JSON/blob in storage does not break app startup.
-- [ ] Quota exceeded → oldest study records evicted, newest kept.
-- [ ] Two tabs on the same study do not corrupt saved state.
-- [ ] Closing the tab immediately after an edit still persists state.
-- [ ] E2E test: save state → reload → assert grid + camera + measurements restored.
-- [ ] Manual regression: default hanging protocol still works with the extension disabled.
+- [x] Old-version records are migrated (or discarded) without errors. *(discarded — `isValidRecord`
+  rejects `version !== SCHEMA_VERSION`; unit-tested in `restore hardening (fail open)`.)*
+- [x] Corrupt JSON/blob in storage does not break app startup. *(fail open — read throw caught +
+  malformed record rejected, best-effort discard; unit-tested.)*
+- [ ] Quota exceeded → oldest study records evicted, newest kept. *(deferred — see Implementation.)*
+- [ ] Two tabs on the same study do not corrupt saved state. *(deferred — see Implementation.)*
+- [x] Closing the tab immediately after an edit still persists state. *(Phase 0 —
+  `pagehide`/`visibilitychange` flush + continuous persist; unit-tested `flushes on pagehide`.)*
+- [ ] E2E test: save state → reload → assert grid + camera + measurements restored. *(deferred.)*
+- [ ] Manual regression: default hanging protocol still works with the extension disabled. *(deferred.)*
 
 ---
 

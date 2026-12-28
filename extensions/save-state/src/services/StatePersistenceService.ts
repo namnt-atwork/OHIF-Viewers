@@ -20,6 +20,41 @@ import { captureUi, restoreUi, type SerializedUi } from '../serialize/ui';
 export const SCHEMA_VERSION = 1;
 
 /**
+ * Structural guard for a restored record. Returns `false` for anything that is
+ * not a well-formed record for the current schema, so `restore()` can fail open
+ * (fall back to the default hanging protocol) instead of crashing while applying
+ * corrupt or stale data.
+ */
+function isValidRecord(record: Record<string, any>): boolean {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    return false;
+  }
+  if (record.version !== SCHEMA_VERSION) {
+    return false;
+  }
+  if (!Array.isArray(record.studyInstanceUIDs)) {
+    return false;
+  }
+  const grid = record.grid;
+  if (grid !== undefined && grid !== null) {
+    if (typeof grid !== 'object' || Array.isArray(grid)) {
+      return false;
+    }
+    if (!grid.layout || typeof grid.layout !== 'object' || Array.isArray(grid.layout)) {
+      return false;
+    }
+    if (
+      grid.viewports !== undefined &&
+      grid.viewports !== null &&
+      !Array.isArray(grid.viewports)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Orchestrates capture/restore of viewer state.
  *
  * - `capture()` snapshots every registered domain (grid + registry modules) into
@@ -495,9 +530,30 @@ export default class StatePersistenceService extends PubSubService {
     }
 
     const key = this.buildKey();
-    const record = await this.storageAdapter.get<Record<string, any>>(key);
+
+    // Phase 6 hardening: a corrupt/unreadable record (failed structured clone,
+    // IndexedDB corruption, etc.) must not crash app startup. Fail open to the
+    // default hanging protocol and best-effort discard the bad record.
+    let record: Record<string, any> | undefined;
+    try {
+      record = await this.storageAdapter.get<Record<string, any>>(key);
+    } catch (error) {
+      this.suppressPersist = false;
+      await this.discardRecord(key);
+      return false;
+    }
+
     if (!record) {
       this.suppressPersist = false;
+      return false;
+    }
+
+    // Reject records that are malformed or from an incompatible schema version
+    // (fail open + discard). A real migration hook can be added here when
+    // SCHEMA_VERSION advances; for now discarding is the safe behavior.
+    if (!isValidRecord(record)) {
+      this.suppressPersist = false;
+      await this.discardRecord(key);
       return false;
     }
 
@@ -516,6 +572,19 @@ export default class StatePersistenceService extends PubSubService {
     await this.registry.restore(record, { servicesManager: this.servicesManager });
     this._broadcastEvent(StatePersistenceService.EVENTS.STATE_RESTORED, { key });
     return true;
+  }
+
+  /**
+   * Best-effort removal of an unusable record (corrupt / wrong schema version).
+   * Deletion can itself fail on a broken database, so errors are swallowed —
+   * fail-open must never throw out of `restore()`.
+   */
+  private async discardRecord(key: string): Promise<void> {
+    try {
+      await this.storageAdapter.delete(key);
+    } catch (error) {
+      // Ignore: a corrupt record may also fail to delete.
+    }
   }
 
   async clear(): Promise<void> {
