@@ -518,7 +518,7 @@ export default class StatePersistenceService extends PubSubService {
       ...(await this.registry.capture({ servicesManager: this.servicesManager })),
     };
 
-    await this.storageAdapter.set(key, record);
+    await this.persistRecord(key, record);
     this._broadcastEvent(StatePersistenceService.EVENTS.STATE_CAPTURED, { key });
     return key;
   }
@@ -585,6 +585,44 @@ export default class StatePersistenceService extends PubSubService {
     } catch (error) {
       // Ignore: a corrupt record may also fail to delete.
     }
+  }
+
+  /**
+   * Writes a record for `key`, serializing concurrent writers across tabs and
+   * refusing to clobber a strictly newer record (Phase 6 multi-tab safety).
+   *
+   * `savedAt` (capture time) acts as the optimistic-concurrency revision: the
+   * stored record is read first and the write is skipped when it is strictly
+   * newer, so two tabs flushing at once can no longer race to overwrite each
+   * other out of order. Web Locks provide the cross-tab mutual exclusion for
+   * that compare-then-write; when unavailable (older browsers, test envs) the
+   * guard still runs best-effort without the lock.
+   *
+   * Limitation: this guards write-ordering races (e.g. two tabs flushing at the
+   * same time), not the "two tabs actively editing the same study in parallel"
+   * semantic last-writer-wins case — that would need a single-writer lease or
+   * per-domain content merge and is deferred as out of scope for now.
+   */
+  private async persistRecord(key: string, record: Record<string, any>): Promise<void> {
+    const write = async () => {
+      const existing = await this.storageAdapter.get<Record<string, any>>(key);
+      if (existing && typeof existing.savedAt === 'number' && existing.savedAt > record.savedAt) {
+        // Another tab already persisted a newer snapshot; don't overwrite it
+        // with this (older) one.
+        return;
+      }
+      await this.storageAdapter.set(key, record);
+    };
+
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.locks &&
+      typeof navigator.locks.request === 'function'
+    ) {
+      await navigator.locks.request(key, { mode: 'exclusive' }, write);
+      return;
+    }
+    await write();
   }
 
   async clear(): Promise<void> {

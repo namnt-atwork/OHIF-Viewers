@@ -381,4 +381,46 @@ describe('StatePersistenceService', () => {
       await expect(adapter.get(key)).resolves.toBeUndefined();
     });
   });
+
+  describe('multi-tab safety (persistRecord)', () => {
+    it('does not clobber a strictly newer record already persisted by another tab', async () => {
+      window.history.pushState({}, '', '/viewer/DICOMWeb');
+      const { service, adapter } = createService();
+      const key = service.buildKey();
+      const newerSavedAt = Date.now() + 60_000;
+      await adapter.set(key, {
+        version: SCHEMA_VERSION,
+        savedAt: newerSavedAt,
+        studyInstanceUIDs: ['study-1', 'study-2'],
+        grid: { layout: { numRows: 1, numCols: 1 } },
+      });
+
+      await expect(service.capture()).resolves.toBe(key);
+
+      const stored = (await adapter.get(key)) as Record<string, any>;
+      expect(stored.savedAt).toBe(newerSavedAt); // stale write skipped
+      expect(stored.studyInstanceUIDs).toEqual(['study-1', 'study-2']);
+    });
+
+    it('serializes the compare-and-swap under an exclusive Web Lock when available', async () => {
+      window.history.pushState({}, '', '/viewer/DICOMWeb');
+      const request = jest.fn((name, options, callback) => callback());
+      Object.defineProperty(navigator, 'locks', {
+        value: { request },
+        configurable: true,
+      });
+
+      try {
+        const { service, adapter } = createService();
+        const key = await service.capture();
+
+        expect(request).toHaveBeenCalledTimes(1);
+        expect(request.mock.calls[0][0]).toBe(key);
+        expect(request.mock.calls[0][1]).toEqual({ mode: 'exclusive' });
+        await expect(adapter.get(key)).resolves.toBeTruthy();
+      } finally {
+        delete (navigator as any).locks;
+      }
+    });
+  });
 });

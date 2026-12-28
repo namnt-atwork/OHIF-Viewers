@@ -184,15 +184,16 @@ key = `${SCHEMA_VERSION}:${scope}:${modeId}:${sortedStudyInstanceUIDs.join('|')}
 ## 6. Phases & Definition of Done
 
 > **Current status (2026-12-28):** Phases 0–4 are **implemented and unit-tested** (extension at
-> `extensions/save-state/`). **Unit tests: 8 suites / 43 tests pass**
+> `extensions/save-state/`). **Unit tests: 8 suites / 45 tests pass**
 > (`jest --ci --runInBand --coverage=false --forceExit`). Browser verification is **partial** —
 > Phase 2 zoom/pan + window/level are confirmed; the remaining Phase 2 cases, Phase 3, and
 > Phase 4 (active tool / cine / synchronizers / HP stage) are pending manual verification
 > (`VIEWER_STATE_PERSISTENCE_MANUAL_TEST.md`).
 >
-> **Phase 6 (hardening):** a first subset is **implemented and unit-tested** — corrupt/partial-data
-> fail-open + schema-version discard (`restore hardening (fail open)`). See the Phase 6 DoD for what
-> is done vs. deferred.
+> **Phase 6 (hardening):** two subsets are **implemented and unit-tested** — (1) corrupt/partial-data
+> fail-open + schema-version discard (`restore hardening (fail open)`), and (2) multi-tab write
+> serialization + stale-write guard (`multi-tab safety (persistRecord)`). See the Phase 6 DoD for
+> what is done vs. deferred.
 >
 > **Deferred (not implemented yet):**
 >
@@ -202,8 +203,8 @@ key = `${SCHEMA_VERSION}:${scope}:${modeId}:${sortedStudyInstanceUIDs.join('|')}
 > - **Modal persistence (About / Preferences / Capture)** — out of scope; these are transient
 >   overlays (`uiModalService`/`ModalProvider`), not panels. See the Phase 4 note for the
 >   technical rationale.
-> - **Phase 6 remaining items** — quota/LRU eviction, multi-tab safety, E2E, HP regression;
->   deferred with reasons in the Phase 6 DoD.
+> - **Phase 6 remaining items** — quota/LRU eviction, E2E, HP regression; deferred with reasons in
+>   the Phase 6 DoD.
 >
 > **DoD convention:** `[x]` = verified by an automated unit test or a recorded manual check
 > (the annotation says which). `[ ]` = not yet verified (the annotation says whether it is
@@ -473,10 +474,11 @@ IndexedDB storage), and stand up the extension skeleton with the storage abstrac
 
 **Objective:** production-readiness and safety.
 
-**Status (2026-12-28):** implemented a first hardening subset — corrupt/partial-data fail-open
+**Status (2026-12-28):** implemented two hardening subsets — (1) corrupt/partial-data fail-open
 (`StatePersistenceService.restore()` validates the record and discards it on failure) + schema
-versioning is **discard-only** (no migration yet). Tab-close flush was already shipped in Phase 0
-(`bindPageLifecycleHandlers`). Quota/LRU, multi-tab safety and E2E remain **deferred** (see DoD).
+versioning **discard-only** (no migration yet), and (2) multi-tab write serialization via Web Locks
+plus a stale-write (`savedAt`) compare-and-swap guard (`persistRecord`). Tab-close flush was already
+shipped in Phase 0 (`bindPageLifecycleHandlers`). Quota/LRU and E2E remain **deferred** (see DoD).
 
 **Implementation:**
 
@@ -486,8 +488,11 @@ versioning is **discard-only** (no migration yet). Tab-close flush was already s
   `storageAdapter.get()` throws and rejects malformed records, discarding them best-effort.)*
 - Storage quota handling + LRU eviction of old study records. *(deferred — only matters once
   Phase 5 segmentation writes large labelmap blobs.)*
-- Multi-tab safety (avoid concurrent writes). *(deferred — low risk for now; last-writer-wins is
-  acceptable until multi-tab on the same study is a real scenario.)*
+- Multi-tab safety (avoid concurrent writes). *(implemented — `persistRecord()` serializes the
+  compare-then-write under a Web Lock and skips a write when a strictly newer `savedAt` record is
+  already stored. Guards write-ordering races between two tabs flushing at once; the
+  "two tabs actively editing in parallel" semantic last-writer-wins case is documented as a
+  residual limitation — see the DoD note.)*
 - Best-effort flush on tab close via `pagehide` / `visibilitychange` / `beforeunload` (state is
   already persisted continuously during interaction — see §2). *(implemented in Phase 0.)*
 - Playwright E2E tests (using the repo's `ohif-test-agent` skill). *(deferred — the manual test
@@ -500,7 +505,10 @@ versioning is **discard-only** (no migration yet). Tab-close flush was already s
 - [x] Corrupt JSON/blob in storage does not break app startup. *(fail open — read throw caught +
   malformed record rejected, best-effort discard; unit-tested.)*
 - [ ] Quota exceeded → oldest study records evicted, newest kept. *(deferred — see Implementation.)*
-- [ ] Two tabs on the same study do not corrupt saved state. *(deferred — see Implementation.)*
+- [x] Two tabs on the same study do not corrupt saved state. *(Web Locks serialize the write and a
+  `savedAt` compare-and-swap skips a stale write — unit-tested `multi-tab safety (persistRecord)`.
+  Covers concurrent/racing flushes; residual limitation: two tabs actively editing in parallel is
+  still last-writer-wins and would need a single-writer lease or per-domain merge.)*
 - [x] Closing the tab immediately after an edit still persists state. *(Phase 0 —
   `pagehide`/`visibilitychange` flush + continuous persist; unit-tested `flushes on pagehide`.)*
 - [ ] E2E test: save state → reload → assert grid + camera + measurements restored. *(deferred.)*
