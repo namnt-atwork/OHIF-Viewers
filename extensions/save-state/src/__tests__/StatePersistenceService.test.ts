@@ -1,6 +1,19 @@
 import StatePersistenceService, { SCHEMA_VERSION } from '../services/StatePersistenceService';
 import type { StateStorageAdapter } from '../services/storage/StateStorageAdapter';
 
+// The restore overlay is mounted imperatively via `createRoot`. Keep it a no-op
+// in tests (we assert on the host container, not on the rendered React tree).
+jest.mock('react-dom/client', () => ({
+  createRoot: jest.fn(() => ({
+    render: jest.fn(),
+    unmount: jest.fn(),
+  })),
+}));
+
+beforeEach(() => {
+  document.body.innerHTML = '';
+});
+
 function createMemoryAdapter() {
   const store = new Map<string, unknown>();
   const adapter: StateStorageAdapter = {
@@ -667,8 +680,6 @@ describe('StatePersistenceService', () => {
         { StudyInstanceUID: 'study-1', SeriesInstanceUID: 'series-1', displaySetInstanceUID: 'ds-1' },
       ];
 
-      const uiModalService = { show: jest.fn(), hide: jest.fn() };
-
       const servicesManager = {
         services: {
           userAuthenticationService: { getUser: () => ({ profile: { sub: 'user-1' } }) },
@@ -679,7 +690,6 @@ describe('StatePersistenceService', () => {
               displaySets.filter(ds => ds.SeriesInstanceUID === seriesUID),
           },
           viewportGridService,
-          uiModalService,
         },
       };
 
@@ -691,7 +701,6 @@ describe('StatePersistenceService', () => {
       return {
         service,
         adapter,
-        uiModalService,
         triggerViewportsReady: () => viewportsReadyCallback?.(),
       };
     }
@@ -711,34 +720,46 @@ describe('StatePersistenceService', () => {
       });
     }
 
-    it('shows the overlay during restore and hides it once the saved state is applied', async () => {
-      const { service, adapter, uiModalService, triggerViewportsReady } = buildLoadingScenario();
+    const overlayEl = () => document.body.querySelector('[data-testid="restore-loading-overlay"]');
+
+    it('shows the overlay during restore and removes it once the saved state is applied', async () => {
+      const { service, adapter, triggerViewportsReady } = buildLoadingScenario();
       await seedRecord(adapter, service, { presentations: {} });
 
       await expect(service.restore()).resolves.toBe(true);
-      expect(uiModalService.show).toHaveBeenCalledTimes(1);
-      expect(uiModalService.hide).not.toHaveBeenCalled();
+      expect(overlayEl()).not.toBeNull();
 
       // applySavedState runs when the restored grid reports ready again.
       triggerViewportsReady();
-      expect(uiModalService.hide).toHaveBeenCalledTimes(1);
+      expect(overlayEl()).toBeNull();
     });
 
-    it('shows and hides the overlay synchronously when only the grid is restored', async () => {
-      const { service, adapter, uiModalService } = buildLoadingScenario();
+    it('shows and removes the overlay synchronously when only the grid is restored', async () => {
+      const { service, adapter } = buildLoadingScenario();
       await seedRecord(adapter, service);
 
       await expect(service.restore()).resolves.toBe(true);
-      expect(uiModalService.show).toHaveBeenCalledTimes(1);
-      expect(uiModalService.hide).toHaveBeenCalledTimes(1);
+      expect(overlayEl()).toBeNull();
     });
 
     it('does not show the overlay when there is no saved record', async () => {
-      const { service, uiModalService } = buildLoadingScenario();
+      const { service } = buildLoadingScenario();
 
       await expect(service.restore()).resolves.toBe(false);
-      expect(uiModalService.show).not.toHaveBeenCalled();
-      expect(uiModalService.hide).not.toHaveBeenCalled();
+      expect(overlayEl()).toBeNull();
+    });
+
+    it('shows the overlay optimistically and hides it when restore finds no record', async () => {
+      const { service } = buildLoadingScenario();
+
+      // The extension's onModeEnter shows the overlay immediately (bridge from
+      // the boot loading) before it knows whether a record exists.
+      service.showRestoreLoading();
+      expect(overlayEl()).not.toBeNull();
+
+      // No record → restore() must dismiss the optimistic overlay.
+      await expect(service.restore()).resolves.toBe(false);
+      expect(overlayEl()).toBeNull();
     });
   });
 });

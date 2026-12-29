@@ -25,6 +25,13 @@ export default {
       return;
     }
 
+    // Show the restore overlay immediately (as a text-less bridge) so it
+    // seamlessly continues the viewer's boot loading instead of flashing the
+    // default layout in the gap between the boot loading hiding
+    // (PROTOCOL_CHANGED) and restore() applying (VIEWPORTS_READY). restore()
+    // dismisses it when there is nothing to restore.
+    statePersistenceService.showRestoreLoading();
+
     // Apply-once: VIEWPORTS_READY fires after the HP builds the grid. Unsubscribe
     // on the first fire so a restore-triggered setLayout cannot re-enter.
     let restored = false;

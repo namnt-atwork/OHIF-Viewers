@@ -16,6 +16,8 @@ import {
   type SerializedMeasurements,
 } from '../serialize/measurements';
 import { captureUi, restoreUi, type SerializedUi } from '../serialize/ui';
+import { createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
 import RestoreLoadingOverlay from '../components/RestoreLoadingOverlay';
 
 export const SCHEMA_VERSION = 1;
@@ -112,8 +114,11 @@ export default class StatePersistenceService extends PubSubService {
   /** Key + in-flight promise for the record prefetched during boot. */
   private prefetchKey: string | null = null;
   private prefetchPromise: Promise<Record<string, any> | undefined> | null = null;
-  /** True while the blocking restore overlay is shown (via uiModalService). */
+  /** True while the blocking restore overlay is shown. */
   private restoreLoadingVisible = false;
+  /** React root + host node for the imperative restore overlay (createRoot). */
+  private restoreLoadingRoot: Root | null = null;
+  private restoreLoadingContainer: HTMLDivElement | null = null;
 
   constructor({ servicesManager, configuration = {} }) {
     super(StatePersistenceService.EVENTS);
@@ -305,37 +310,65 @@ export default class StatePersistenceService extends PubSubService {
   }
 
   /**
-   * Shows the blocking restore overlay via `uiModalService`. A no-op when the
-   * modal service is unavailable (e.g. tests, or a mode without the provider).
+   * Shows the blocking restore overlay as a standalone, fixed layer mounted
+   * imperatively with `createRoot` (not through `uiModalService`, whose full
+   * screen backdrop would dim/cover the toolbar). It fills only the area below
+   * the 52px toolbar — matching the viewer's own boot loading — so the toolbar
+   * stays visible above it. A no-op in environments without a DOM.
+   *
+   * `message` is optional: without it (the optimistic "bridge" call made from
+   * `onModeEnter`) the overlay renders the exact same spinner as the boot
+   * loading, so the two loadings merge into one continuous indicator with no
+   * flash of the default layout. Once a saved record is confirmed, `restore()`
+   * re-renders the overlay with a message to tell the user state is restoring.
    */
-  private showRestoreLoading(): void {
-    if (this.restoreLoadingVisible) {
+  public showRestoreLoading(message?: string): void {
+    if (typeof document === 'undefined') {
       return;
     }
-    const uiModalService = this.servicesManager?.services?.uiModalService;
-    if (!uiModalService?.show) {
-      return;
+
+    // Lazily create the host node + React root on the first call, then reuse
+    // them so a later message update re-renders in place (no remount flicker).
+    let root = this.restoreLoadingRoot;
+    if (!this.restoreLoadingContainer || !root) {
+      const container = document.createElement('div');
+      container.setAttribute('data-testid', 'restore-loading-overlay');
+      document.body.appendChild(container);
+      this.restoreLoadingContainer = container;
+      root = createRoot(container);
+      this.restoreLoadingRoot = root;
     }
+
     this.restoreLoadingVisible = true;
-    uiModalService.show({
-      content: RestoreLoadingOverlay,
-      title: null,
-      shouldCloseOnEsc: false,
-      shouldCloseOnOverlayClick: false,
-    });
+
+    // Reuse the app's standard loading indicator (respecting any customization)
+    // so the restore overlay is visually consistent with the viewer's own boot
+    // loading. Falls back to the default inside RestoreLoadingOverlay when no
+    // customization service / loader is available.
+    const customizationService = this.servicesManager?.services?.customizationService;
+    const LoadingIndicator =
+      customizationService?.getCustomization?.('ui.loadingIndicatorProgress') || undefined;
+
+    root.render(createElement(RestoreLoadingOverlay, { LoadingIndicator, message }));
   }
 
   /**
    * Hides the restore overlay. Idempotent and safe to call when no overlay was
-   * shown (e.g. the modal service is missing), so it never dismisses an
-   * unrelated modal.
+   * shown, so it never dismisses an unrelated modal.
    */
   public hideRestoreLoading(): void {
     if (!this.restoreLoadingVisible) {
       return;
     }
     this.restoreLoadingVisible = false;
-    this.servicesManager?.services?.uiModalService?.hide?.();
+
+    const root = this.restoreLoadingRoot;
+    this.restoreLoadingRoot = null;
+    const container = this.restoreLoadingContainer;
+    this.restoreLoadingContainer = null;
+
+    root?.unmount();
+    container?.remove();
   }
 
   /**
@@ -625,6 +658,7 @@ export default class StatePersistenceService extends PubSubService {
   async restore(): Promise<boolean> {
     const studyInstanceUIDs = this.resolveStudyInstanceUIDs();
     if (!studyInstanceUIDs.length) {
+      this.hideRestoreLoading();
       return false;
     }
 
@@ -644,11 +678,13 @@ export default class StatePersistenceService extends PubSubService {
     } catch (error) {
       this.suppressPersist = false;
       await this.discardRecord(key);
+      this.hideRestoreLoading();
       return false;
     }
 
     if (!record) {
       this.suppressPersist = false;
+      this.hideRestoreLoading();
       return false;
     }
 
@@ -658,6 +694,7 @@ export default class StatePersistenceService extends PubSubService {
     if (!isValidRecord(record)) {
       this.suppressPersist = false;
       await this.discardRecord(key);
+      this.hideRestoreLoading();
       return false;
     }
 
@@ -665,7 +702,7 @@ export default class StatePersistenceService extends PubSubService {
 
     // Block interaction from here until the saved state is fully applied, so the
     // user cannot interact with (or see) the default layout before restore lands.
-    this.showRestoreLoading();
+    this.showRestoreLoading('Restoring saved state…');
 
     try {
       if (record.grid) {
