@@ -423,4 +423,203 @@ describe('StatePersistenceService', () => {
       }
     });
   });
+
+  describe('restore timing (defer saved state until grid is ready)', () => {
+    function buildRestoreScenario(hpViewports, hpLayout = { numRows: 1, numCols: 1 }) {
+      window.history.pushState({}, '', '/viewer/DICOMWeb');
+      const { adapter } = createMemoryAdapter();
+
+      const subscribe = jest.fn(() => ({ unsubscribe: jest.fn() }));
+      const viewportGridService = {
+        getState: () => ({
+          layout: { ...hpLayout, layoutType: 'grid' },
+          isHangingProtocolLayout: true,
+          activeViewportId: 'vp-1',
+          viewports: new Map(hpViewports),
+        }),
+        getLayoutOptionsFromState: () => [],
+        setLayout: jest.fn().mockImplementation(async options => {
+          const { numRows, numCols, findOrCreateViewport } = options;
+          for (let row = 0; row < numRows; row++) {
+            for (let col = 0; col < numCols; col++) {
+              findOrCreateViewport(col + row * numCols, `${col}-${row}`);
+            }
+          }
+        }),
+        setActiveViewportId: jest.fn(),
+        subscribe,
+        EVENTS: {
+          GRID_STATE_CHANGED: 'grid',
+          ACTIVE_VIEWPORT_ID_CHANGED: 'active',
+          VIEWPORTS_READY: 'viewportsReady',
+        },
+      };
+
+      const displaySets = [
+        { StudyInstanceUID: 'study-1', SeriesInstanceUID: 'series-1', displaySetInstanceUID: 'ds-1' },
+        { StudyInstanceUID: 'study-2', SeriesInstanceUID: 'series-2', displaySetInstanceUID: 'ds-2' },
+      ];
+
+      const servicesManager = {
+        services: {
+          userAuthenticationService: { getUser: () => ({ profile: { sub: 'user-1' } }) },
+          displaySetService: {
+            getActiveDisplaySets: () => displaySets,
+            getDisplaySetByUID: uid => displaySets.find(ds => ds.displaySetInstanceUID === uid),
+            getDisplaySetsForSeries: seriesUID =>
+              displaySets.filter(ds => ds.SeriesInstanceUID === seriesUID),
+          },
+          viewportGridService,
+        },
+      };
+
+      const service = new StatePersistenceService({
+        servicesManager,
+        configuration: { storageAdapter: adapter },
+      });
+
+      return { service, adapter, viewportGridService, subscribe };
+    }
+
+    function seedGrid(adapter, service, grid) {
+      return adapter.set(service.buildKey(), {
+        version: SCHEMA_VERSION,
+        studyInstanceUIDs: ['study-1', 'study-2'],
+        grid,
+        // Non-null so restore() takes the presentations/measurements/UI branch.
+        presentations: {},
+      });
+    }
+
+    it('defers saved state by subscribing to VIEWPORTS_READY even when dimensions are unchanged', async () => {
+      const { service, adapter, viewportGridService, subscribe } = buildRestoreScenario(
+        [
+          ['vp-1', { viewportId: 'vp-1', positionId: '0-0', displaySetInstanceUIDs: ['ds-1'] }],
+          ['vp-2', { viewportId: 'vp-2', positionId: '1-0', displaySetInstanceUIDs: ['ds-2'] }],
+        ],
+        { numRows: 1, numCols: 2 }
+      );
+
+      await seedGrid(adapter, service, {
+        layout: { numRows: 1, numCols: 2, layoutType: 'grid' },
+        isHangingProtocolLayout: false,
+        activeViewportId: 'vp-1',
+        layoutOptions: [
+          { x: 0, y: 0, width: 0.5, height: 1 },
+          { x: 0.5, y: 0, width: 0.5, height: 1 },
+        ],
+        viewports: [
+          { viewportId: 'vp-1', positionId: '0-0', seriesInstanceUIDs: ['series-1'] },
+          { viewportId: 'vp-2', positionId: '1-0', seriesInstanceUIDs: ['series-2'] },
+        ],
+      });
+
+      await expect(service.restore()).resolves.toBe(true);
+      expect(viewportGridService.setLayout).toHaveBeenCalledTimes(1);
+      // `restoreGrid`'s setLayout always resets the viewports to not-ready, so
+      // saved presentations/measurements/UI must be deferred until the restored
+      // grid is ready again — never applied synchronously (the earlier
+      // "apply immediately" fast path lost the restored state).
+      expect(subscribe).toHaveBeenCalledWith('viewportsReady', expect.any(Function));
+    });
+
+    it('defers saved state by subscribing to VIEWPORTS_READY when dimensions change', async () => {
+      const { service, adapter, viewportGridService, subscribe } = buildRestoreScenario([
+        ['vp-1', { viewportId: 'vp-1', positionId: '0-0', displaySetInstanceUIDs: ['ds-1'] }],
+      ]);
+
+      await seedGrid(adapter, service, {
+        layout: { numRows: 1, numCols: 2, layoutType: 'grid' },
+        isHangingProtocolLayout: false,
+        activeViewportId: 'vp-1',
+        layoutOptions: [
+          { x: 0, y: 0, width: 0.5, height: 1 },
+          { x: 0.5, y: 0, width: 0.5, height: 1 },
+        ],
+        viewports: [
+          { viewportId: 'vp-1', positionId: '0-0', seriesInstanceUIDs: ['series-1'] },
+          { viewportId: 'vp-2', positionId: '1-0', seriesInstanceUIDs: ['series-2'] },
+        ],
+      });
+
+      await expect(service.restore()).resolves.toBe(true);
+      expect(viewportGridService.setLayout).toHaveBeenCalledTimes(1);
+      // Layout dimensions (1x1 -> 1x2) changed, so the layout hash changes and a
+      // second VIEWPORTS_READY will fire once the new viewport is ready.
+      expect(subscribe).toHaveBeenCalledWith('viewportsReady', expect.any(Function));
+    });
+
+    it('falls back to applying saved state after the timeout when no VIEWPORTS_READY re-fires', async () => {
+      jest.useFakeTimers();
+      try {
+        const { service, adapter, subscribe } = buildRestoreScenario([
+          ['vp-1', { viewportId: 'vp-1', positionId: '0-0', displaySetInstanceUIDs: ['ds-1'] }],
+        ]);
+
+        await seedGrid(adapter, service, {
+          layout: { numRows: 1, numCols: 1, layoutType: 'grid' },
+          isHangingProtocolLayout: false,
+          activeViewportId: 'vp-1',
+          layoutOptions: [{ x: 0, y: 0, width: 1, height: 1 }],
+          viewports: [{ viewportId: 'vp-1', positionId: '0-0', seriesInstanceUIDs: ['series-1'] }],
+        });
+
+        await service.restore();
+
+        // Same dimensions (1x1 -> 1x1): the layout hash is unchanged, so no
+        // second VIEWPORTS_READY fires. The fallback timer must apply the saved
+        // state once the viewport has re-configured in place.
+        const subscription = subscribe.mock.results[0].value;
+        expect(subscription.unsubscribe).not.toHaveBeenCalled();
+
+        jest.advanceTimersByTime(3000);
+        expect(subscription.unsubscribe).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('prefetch (parallel with HP boot)', () => {
+    it('reads the record during onModeEnter so restore() reuses the in-flight read', async () => {
+      window.history.pushState({}, '', '/viewer/DICOMWeb');
+      const { adapter } = createMemoryAdapter();
+      let getCalls = 0;
+      const wrappedAdapter: StateStorageAdapter = {
+        ...adapter,
+        get: jest.fn(async key => {
+          getCalls++;
+          return adapter.get(key);
+        }),
+      };
+
+      const { service } = createService({ storageAdapter: wrappedAdapter });
+      await wrappedAdapter.set(service.buildKey(), {
+        version: SCHEMA_VERSION,
+        studyInstanceUIDs: ['study-1', 'study-2'],
+        grid: {
+          layout: { numRows: 1, numCols: 2, layoutType: 'grid' },
+          isHangingProtocolLayout: false,
+          activeViewportId: 'vp-1',
+          layoutOptions: [
+            { x: 0, y: 0, width: 0.5, height: 1 },
+            { x: 0.5, y: 0, width: 0.5, height: 1 },
+          ],
+          viewports: [
+            { viewportId: 'vp-1', positionId: '0-0', seriesInstanceUIDs: ['series-1'] },
+            { viewportId: 'vp-2', positionId: '1-0', seriesInstanceUIDs: ['series-2'] },
+          ],
+        },
+      });
+
+      service.onModeEnter(); // starts the prefetch read in parallel with the HP
+
+      expect(getCalls).toBeGreaterThanOrEqual(1);
+      const readsAfterEnter = getCalls;
+
+      await expect(service.restore()).resolves.toBe(true);
+      // restore() reuses the prefetched read instead of issuing a second one.
+      expect(getCalls).toBe(readsAfterEnter);
+    });
+  });
 });

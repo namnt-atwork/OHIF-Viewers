@@ -108,6 +108,9 @@ export default class StatePersistenceService extends PubSubService {
   private latestUi: SerializedUi | null = null;
   private uiRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private uiUnsubscriptions: Array<{ unsubscribe: () => void }> = [];
+  /** Key + in-flight promise for the record prefetched during boot. */
+  private prefetchKey: string | null = null;
+  private prefetchPromise: Promise<Record<string, any> | undefined> | null = null;
 
   constructor({ servicesManager, configuration = {} }) {
     super(StatePersistenceService.EVENTS);
@@ -147,6 +150,10 @@ export default class StatePersistenceService extends PubSubService {
     // still empty and a write here would clobber the saved record (especially
     // for slow studies, where it fires before restore() reads the record).
     this.suppressPersist = true;
+    // Invalidate any record prefetched for a previous session so a mode re-entry
+    // re-reads the (possibly updated) record instead of reusing a stale one.
+    this.prefetchKey = null;
+    this.prefetchPromise = null;
     this.refreshGridSnapshot();
     this.startGridSnapshotSubscription();
     this.refreshMeasurementsSnapshot();
@@ -166,6 +173,30 @@ export default class StatePersistenceService extends PubSubService {
     this.latestGrid = captureGrid(viewportGridService, displaySetService);
     this.refreshPresentationsSnapshot();
     this.refreshUiSnapshot();
+    this.maybePrefetchRecord();
+  }
+
+  /**
+   * Starts the IndexedDB read for the current key as early as possible (in
+   * parallel with the hanging protocol's image loading) and caches the in-flight
+   * promise. `restore()` reuses it when the key matches, so the read no longer
+   * sits on the critical path after `VIEWPORTS_READY`.
+   */
+  private maybePrefetchRecord(): void {
+    const studyInstanceUIDs = this.resolveStudyInstanceUIDs();
+    if (!studyInstanceUIDs.length) {
+      return;
+    }
+    const key = this.buildKey();
+    if (this.prefetchKey === key && this.prefetchPromise) {
+      return;
+    }
+    this.prefetchKey = key;
+    // Keep the raw promise so restore() can await it and surface a rejection for
+    // the fail-open discard path. The no-op catch only prevents an unhandled
+    // rejection if restore() never awaits it.
+    this.prefetchPromise = this.storageAdapter.get<Record<string, any>>(key);
+    this.prefetchPromise.catch(() => undefined);
   }
 
   /**
@@ -222,60 +253,85 @@ export default class StatePersistenceService extends PubSubService {
   }
 
   /**
-   * Applies saved presentations + measurements once the grid restore has
-   * re-created the viewports and they are ready again (the second VIEWPORTS_READY).
-   * A fixed setTimeout is too early/too late depending on study load time.
+   * Applies saved presentations + measurements + UI state, then re-captures so
+   * the debounced write does not clobber the saved record with empty snapshots.
+   */
+  private applySavedState(record: Record<string, any>): void {
+    const viewportGridService = this.servicesManager?.services?.viewportGridService;
+    const { cornerstoneViewportService, measurementService, displaySetService } =
+      this.servicesManager?.services ?? {};
+
+    if (record.presentations) {
+      restorePresentations(
+        viewportGridService,
+        cornerstoneViewportService,
+        displaySetService,
+        record.presentations
+      );
+    }
+    if (record.measurements) {
+      restoreMeasurements(measurementService, displaySetService, record.measurements);
+    }
+    if (record.ui) {
+      restoreUi(this.servicesManager?.services, record.ui);
+    }
+
+    // Re-capture the restored state so a later persist writes the restored (not
+    // empty) snapshots instead of clobbering the saved record with null
+    // measurements/presentations. addRawMeasurement broadcasts
+    // RAW_MEASUREMENT_ADDED (not MEASUREMENT_ADDED), so it would not otherwise
+    // refresh the measurement snapshot. Suppress the debounced persist during
+    // this re-capture: restore() must only update the in-memory snapshots, and
+    // an immediate write here would race the still-settling grid (in production
+    // `suppressPersist` is already true from onModeEnter; this keeps the path
+    // correct when restore() runs without it).
+    const previousSuppress = this.suppressPersist;
+    this.suppressPersist = true;
+    try {
+      this.refreshGridSnapshot();
+      this.refreshMeasurementsSnapshot();
+    } finally {
+      this.suppressPersist = previousSuppress;
+    }
+  }
+
+  /**
+   * Applies saved presentations + measurements + UI state once the restored
+   * layout's viewports are ready again. The restore's `setLayout` always resets
+   * each viewport to `isReady: false`, so the saved state must not be applied
+   * until the viewports have re-mounted/enabled.
+   *
+   * A second `VIEWPORTS_READY` fires only when the restored layout changes the
+   * grid's `${numCols}-${numRows}` hash. When the dimensions are unchanged the
+   * hash is identical and that event never re-fires, so a fixed-timeout fallback
+   * covers the unchanged case (where the viewport re-configures in place).
    */
   private restoreAfterGridReady(record: Record<string, any>): void {
     const viewportGridService = this.servicesManager?.services?.viewportGridService;
     if (!viewportGridService?.subscribe || !viewportGridService.EVENTS?.VIEWPORTS_READY) {
+      // Cannot wait for readiness; apply best-effort now (setPresentations
+      // no-ops safely for viewports that are not mounted yet).
+      this.applySavedState(record);
       return;
     }
-
-    const apply = () => {
-      const { cornerstoneViewportService, measurementService, displaySetService } =
-        this.servicesManager?.services ?? {};
-      if (record.presentations) {
-        restorePresentations(
-          viewportGridService,
-          cornerstoneViewportService,
-          displaySetService,
-          record.presentations
-        );
-      }
-      if (record.measurements) {
-        restoreMeasurements(measurementService, displaySetService, record.measurements);
-      }
-      if (record.ui) {
-        restoreUi(this.servicesManager?.services, record.ui);
-      }
-
-      // Re-capture the restored state so the debounced write scheduled at
-      // onModeEnter (which captured empty snapshots) does not clobber the saved
-      // record with null measurements/presentations. addRawMeasurement broadcasts
-      // RAW_MEASUREMENT_ADDED (not MEASUREMENT_ADDED), so it would not otherwise
-      // refresh the measurement snapshot.
-      this.refreshGridSnapshot();
-      this.refreshMeasurementsSnapshot();
-    };
 
     let subscription = viewportGridService.subscribe(
       viewportGridService.EVENTS.VIEWPORTS_READY,
       () => {
         subscription?.unsubscribe();
         subscription = null;
-        apply();
+        this.applySavedState(record);
       }
     );
 
-    // Fallback for when the restored layout is identical to the HP's, so no
-    // second VIEWPORTS_READY fires (same layout hash). Generous delay so the
-    // normal path above wins first.
+    // Fallback for when the restored layout's dimensions are identical to the
+    // HP's, so no second VIEWPORTS_READY fires (same layout hash). Generous
+    // delay so the normal path above wins first.
     setTimeout(() => {
       if (subscription) {
         subscription.unsubscribe();
         subscription = null;
-        apply();
+        this.applySavedState(record);
       }
     }, this.presentationRestoreDelayMs);
   }
@@ -536,7 +592,12 @@ export default class StatePersistenceService extends PubSubService {
     // default hanging protocol and best-effort discard the bad record.
     let record: Record<string, any> | undefined;
     try {
-      record = await this.storageAdapter.get<Record<string, any>>(key);
+      // Reuse the prefetch started during boot when the key matches; otherwise
+      // fall back to a direct read.
+      record =
+        this.prefetchKey === key && this.prefetchPromise
+          ? await this.prefetchPromise
+          : await this.storageAdapter.get<Record<string, any>>(key);
     } catch (error) {
       this.suppressPersist = false;
       await this.discardRecord(key);
@@ -558,10 +619,15 @@ export default class StatePersistenceService extends PubSubService {
     }
 
     const { viewportGridService, displaySetService } = this.servicesManager?.services ?? {};
+
     if (record.grid) {
       await restoreGrid(viewportGridService, displaySetService, record.grid);
     }
     if (record.presentations || record.measurements || record.ui) {
+      // `restoreGrid`'s `setLayout` dispatches a React state update, so its
+      // reducer (and the per-viewport re-configuration) run after this async
+      // function has already continued. Apply the saved presentations +
+      // measurements + UI only once those viewports are ready again.
       this.restoreAfterGridReady(record);
     }
 

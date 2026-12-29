@@ -163,4 +163,3 @@ describe('grid serialization (Phase 1)', () => {
     expect(layoutArg.activeViewportId).toBe('restored-1-0');
   });
 });
-

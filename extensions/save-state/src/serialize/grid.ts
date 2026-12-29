@@ -115,6 +115,17 @@ export function captureGrid(
   };
 }
 
+/**
+ * Restores the saved grid layout onto the viewports the hanging protocol has
+ * already placed, re-mapping each viewport's series by `SeriesInstanceUID`.
+ *
+ * Note: this calls `viewportGridService.setLayout`, whose reducer (and thus the
+ * `findOrCreateViewport` callback) runs on a later React render, not
+ * synchronously within this function. Callers must not use this return value to
+ * detect whether new viewports were created — decide whether to wait for the
+ * next `VIEWPORTS_READY` from the layout *dimensions* instead (see
+ * `StatePersistenceService.restore()`).
+ */
 export async function restoreGrid(
   viewportGridService: ViewportGridServiceLike | undefined,
   displaySetService: DisplaySetServiceLike | undefined,
