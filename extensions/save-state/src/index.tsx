@@ -50,6 +50,9 @@ export default {
     restoreSubscription = null;
 
     const { statePersistenceService } = servicesManager.services;
+    // Dismiss any still-visible restore overlay (e.g. the user navigated away
+    // mid-restore) so it cannot leak onto the next mode.
+    statePersistenceService?.hideRestoreLoading?.();
     // Grid + display sets + measurements + tool groups + panels are still intact
     // here: their resets run as SERVICE hooks, which execute after every
     // extension hook (see plan §4). Presentation/sync/cine/segmentation are NOT

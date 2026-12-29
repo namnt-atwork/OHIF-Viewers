@@ -16,6 +16,7 @@ import {
   type SerializedMeasurements,
 } from '../serialize/measurements';
 import { captureUi, restoreUi, type SerializedUi } from '../serialize/ui';
+import RestoreLoadingOverlay from '../components/RestoreLoadingOverlay';
 
 export const SCHEMA_VERSION = 1;
 
@@ -111,6 +112,8 @@ export default class StatePersistenceService extends PubSubService {
   /** Key + in-flight promise for the record prefetched during boot. */
   private prefetchKey: string | null = null;
   private prefetchPromise: Promise<Record<string, any> | undefined> | null = null;
+  /** True while the blocking restore overlay is shown (via uiModalService). */
+  private restoreLoadingVisible = false;
 
   constructor({ servicesManager, configuration = {} }) {
     super(StatePersistenceService.EVENTS);
@@ -257,42 +260,82 @@ export default class StatePersistenceService extends PubSubService {
    * the debounced write does not clobber the saved record with empty snapshots.
    */
   private applySavedState(record: Record<string, any>): void {
-    const viewportGridService = this.servicesManager?.services?.viewportGridService;
-    const { cornerstoneViewportService, measurementService, displaySetService } =
-      this.servicesManager?.services ?? {};
-
-    if (record.presentations) {
-      restorePresentations(
-        viewportGridService,
-        cornerstoneViewportService,
-        displaySetService,
-        record.presentations
-      );
-    }
-    if (record.measurements) {
-      restoreMeasurements(measurementService, displaySetService, record.measurements);
-    }
-    if (record.ui) {
-      restoreUi(this.servicesManager?.services, record.ui);
-    }
-
-    // Re-capture the restored state so a later persist writes the restored (not
-    // empty) snapshots instead of clobbering the saved record with null
-    // measurements/presentations. addRawMeasurement broadcasts
-    // RAW_MEASUREMENT_ADDED (not MEASUREMENT_ADDED), so it would not otherwise
-    // refresh the measurement snapshot. Suppress the debounced persist during
-    // this re-capture: restore() must only update the in-memory snapshots, and
-    // an immediate write here would race the still-settling grid (in production
-    // `suppressPersist` is already true from onModeEnter; this keeps the path
-    // correct when restore() runs without it).
-    const previousSuppress = this.suppressPersist;
-    this.suppressPersist = true;
     try {
-      this.refreshGridSnapshot();
-      this.refreshMeasurementsSnapshot();
+      const viewportGridService = this.servicesManager?.services?.viewportGridService;
+      const { cornerstoneViewportService, measurementService, displaySetService } =
+        this.servicesManager?.services ?? {};
+
+      if (record.presentations) {
+        restorePresentations(
+          viewportGridService,
+          cornerstoneViewportService,
+          displaySetService,
+          record.presentations
+        );
+      }
+      if (record.measurements) {
+        restoreMeasurements(measurementService, displaySetService, record.measurements);
+      }
+      if (record.ui) {
+        restoreUi(this.servicesManager?.services, record.ui);
+      }
+
+      // Re-capture the restored state so a later persist writes the restored (not
+      // empty) snapshots instead of clobbering the saved record with null
+      // measurements/presentations. addRawMeasurement broadcasts
+      // RAW_MEASUREMENT_ADDED (not MEASUREMENT_ADDED), so it would not otherwise
+      // refresh the measurement snapshot. Suppress the debounced persist during
+      // this re-capture: restore() must only update the in-memory snapshots, and
+      // an immediate write here would race the still-settling grid (in production
+      // `suppressPersist` is already true from onModeEnter; this keeps the path
+      // correct when restore() runs without it).
+      const previousSuppress = this.suppressPersist;
+      this.suppressPersist = true;
+      try {
+        this.refreshGridSnapshot();
+        this.refreshMeasurementsSnapshot();
+      } finally {
+        this.suppressPersist = previousSuppress;
+      }
     } finally {
-      this.suppressPersist = previousSuppress;
+      // Always clear the blocking restore overlay, even if applying one of the
+      // saved domains throws, so a restore error cannot leave the viewer frozen.
+      this.hideRestoreLoading();
     }
+  }
+
+  /**
+   * Shows the blocking restore overlay via `uiModalService`. A no-op when the
+   * modal service is unavailable (e.g. tests, or a mode without the provider).
+   */
+  private showRestoreLoading(): void {
+    if (this.restoreLoadingVisible) {
+      return;
+    }
+    const uiModalService = this.servicesManager?.services?.uiModalService;
+    if (!uiModalService?.show) {
+      return;
+    }
+    this.restoreLoadingVisible = true;
+    uiModalService.show({
+      content: RestoreLoadingOverlay,
+      title: null,
+      shouldCloseOnEsc: false,
+      shouldCloseOnOverlayClick: false,
+    });
+  }
+
+  /**
+   * Hides the restore overlay. Idempotent and safe to call when no overlay was
+   * shown (e.g. the modal service is missing), so it never dismisses an
+   * unrelated modal.
+   */
+  public hideRestoreLoading(): void {
+    if (!this.restoreLoadingVisible) {
+      return;
+    }
+    this.restoreLoadingVisible = false;
+    this.servicesManager?.services?.uiModalService?.hide?.();
   }
 
   /**
@@ -620,24 +663,42 @@ export default class StatePersistenceService extends PubSubService {
 
     const { viewportGridService, displaySetService } = this.servicesManager?.services ?? {};
 
-    if (record.grid) {
-      await restoreGrid(viewportGridService, displaySetService, record.grid);
-    }
-    if (record.presentations || record.measurements || record.ui) {
-      // `restoreGrid`'s `setLayout` dispatches a React state update, so its
-      // reducer (and the per-viewport re-configuration) run after this async
-      // function has already continued. Apply the saved presentations +
-      // measurements + UI only once those viewports are ready again.
-      this.restoreAfterGridReady(record);
-    }
+    // Block interaction from here until the saved state is fully applied, so the
+    // user cannot interact with (or see) the default layout before restore lands.
+    this.showRestoreLoading();
 
-    // Re-enable the debounced persist now that the saved state has been read and
-    // the (empty) boot-time snapshots can no longer clobber it.
-    this.suppressPersist = false;
+    try {
+      if (record.grid) {
+        await restoreGrid(viewportGridService, displaySetService, record.grid);
+      }
+      const hasDeferredState = Boolean(record.presentations || record.measurements || record.ui);
+      if (hasDeferredState) {
+        // `restoreGrid`'s `setLayout` dispatches a React state update, so its
+        // reducer (and the per-viewport re-configuration) run after this async
+        // function has already continued. Apply the saved presentations +
+        // measurements + UI only once those viewports are ready again
+        // (applySavedState clears the loading overlay when done).
+        this.restoreAfterGridReady(record);
+      }
 
-    await this.registry.restore(record, { servicesManager: this.servicesManager });
-    this._broadcastEvent(StatePersistenceService.EVENTS.STATE_RESTORED, { key });
-    return true;
+      // Re-enable the debounced persist now that the saved state has been read and
+      // the (empty) boot-time snapshots can no longer clobber it.
+      this.suppressPersist = false;
+
+      await this.registry.restore(record, { servicesManager: this.servicesManager });
+      this._broadcastEvent(StatePersistenceService.EVENTS.STATE_RESTORED, { key });
+
+      if (!hasDeferredState) {
+        // Grid + registry only (no deferred presentations/measurements/UI):
+        // everything was applied synchronously above, so clear the overlay now.
+        this.hideRestoreLoading();
+      }
+      return true;
+    } catch (error) {
+      // Fail open, but never leave the blocking overlay up.
+      this.hideRestoreLoading();
+      throw error;
+    }
   }
 
   /**

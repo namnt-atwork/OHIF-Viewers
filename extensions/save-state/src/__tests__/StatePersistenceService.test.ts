@@ -622,4 +622,123 @@ describe('StatePersistenceService', () => {
       expect(getCalls).toBe(readsAfterEnter);
     });
   });
+
+  describe('restore loading overlay (blocks interaction)', () => {
+    function buildLoadingScenario() {
+      window.history.pushState({}, '', '/viewer/DICOMWeb');
+      const { adapter } = createMemoryAdapter();
+
+      let viewportsReadyCallback: (() => void) | null = null;
+      const subscribe = jest.fn((event, callback) => {
+        if (event === 'viewportsReady') {
+          viewportsReadyCallback = callback;
+        }
+        return { unsubscribe: jest.fn() };
+      });
+
+      const viewportGridService = {
+        getState: () => ({
+          layout: { numRows: 1, numCols: 1, layoutType: 'grid' },
+          isHangingProtocolLayout: true,
+          activeViewportId: 'vp-1',
+          viewports: new Map([
+            ['vp-1', { viewportId: 'vp-1', positionId: '0-0', displaySetInstanceUIDs: ['ds-1'] }],
+          ]),
+        }),
+        getLayoutOptionsFromState: () => [],
+        setLayout: jest.fn().mockImplementation(async options => {
+          const { numRows, numCols, findOrCreateViewport } = options;
+          for (let row = 0; row < numRows; row++) {
+            for (let col = 0; col < numCols; col++) {
+              findOrCreateViewport(col + row * numCols, `${col}-${row}`);
+            }
+          }
+        }),
+        setActiveViewportId: jest.fn(),
+        subscribe,
+        EVENTS: {
+          GRID_STATE_CHANGED: 'grid',
+          ACTIVE_VIEWPORT_ID_CHANGED: 'active',
+          VIEWPORTS_READY: 'viewportsReady',
+        },
+      };
+
+      const displaySets = [
+        { StudyInstanceUID: 'study-1', SeriesInstanceUID: 'series-1', displaySetInstanceUID: 'ds-1' },
+      ];
+
+      const uiModalService = { show: jest.fn(), hide: jest.fn() };
+
+      const servicesManager = {
+        services: {
+          userAuthenticationService: { getUser: () => ({ profile: { sub: 'user-1' } }) },
+          displaySetService: {
+            getActiveDisplaySets: () => displaySets,
+            getDisplaySetByUID: uid => displaySets.find(ds => ds.displaySetInstanceUID === uid),
+            getDisplaySetsForSeries: seriesUID =>
+              displaySets.filter(ds => ds.SeriesInstanceUID === seriesUID),
+          },
+          viewportGridService,
+          uiModalService,
+        },
+      };
+
+      const service = new StatePersistenceService({
+        servicesManager,
+        configuration: { storageAdapter: adapter },
+      });
+
+      return {
+        service,
+        adapter,
+        uiModalService,
+        triggerViewportsReady: () => viewportsReadyCallback?.(),
+      };
+    }
+
+    function seedRecord(adapter, service, extra = {}) {
+      return adapter.set(service.buildKey(), {
+        version: SCHEMA_VERSION,
+        studyInstanceUIDs: ['study-1'],
+        grid: {
+          layout: { numRows: 1, numCols: 1, layoutType: 'grid' },
+          isHangingProtocolLayout: false,
+          activeViewportId: 'vp-1',
+          layoutOptions: [{ x: 0, y: 0, width: 1, height: 1 }],
+          viewports: [{ viewportId: 'vp-1', positionId: '0-0', seriesInstanceUIDs: ['series-1'] }],
+        },
+        ...extra,
+      });
+    }
+
+    it('shows the overlay during restore and hides it once the saved state is applied', async () => {
+      const { service, adapter, uiModalService, triggerViewportsReady } = buildLoadingScenario();
+      await seedRecord(adapter, service, { presentations: {} });
+
+      await expect(service.restore()).resolves.toBe(true);
+      expect(uiModalService.show).toHaveBeenCalledTimes(1);
+      expect(uiModalService.hide).not.toHaveBeenCalled();
+
+      // applySavedState runs when the restored grid reports ready again.
+      triggerViewportsReady();
+      expect(uiModalService.hide).toHaveBeenCalledTimes(1);
+    });
+
+    it('shows and hides the overlay synchronously when only the grid is restored', async () => {
+      const { service, adapter, uiModalService } = buildLoadingScenario();
+      await seedRecord(adapter, service);
+
+      await expect(service.restore()).resolves.toBe(true);
+      expect(uiModalService.show).toHaveBeenCalledTimes(1);
+      expect(uiModalService.hide).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not show the overlay when there is no saved record', async () => {
+      const { service, uiModalService } = buildLoadingScenario();
+
+      await expect(service.restore()).resolves.toBe(false);
+      expect(uiModalService.show).not.toHaveBeenCalled();
+      expect(uiModalService.hide).not.toHaveBeenCalled();
+    });
+  });
 });
